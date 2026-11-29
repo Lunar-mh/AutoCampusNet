@@ -310,8 +310,8 @@ class NetworkMonitor:
         self.aggressive_mode = True
         self.aggressive_start_time = time.time()
 
-        # 1. 尝试重连 WiFi：当 WiFi 断开，或网关持续不可达且已连续失败（网卡假死/ARP脱节）时强制重连
-        need_force_wifi = (not snapshot.wifi_ok) or (not snapshot.gateway_ok and self.retry_count > 0)
+        # 1. 尝试重连 WiFi：当 WiFi 断开，或网关不可达（网卡假死/ARP脱节）时立即强制重连刷新链路
+        need_force_wifi = (not snapshot.wifi_ok) or (not snapshot.gateway_ok)
         if not snapshot.wifi_ok or need_force_wifi:
             if is_campus:
                 target_ssids = self._get_campus_ssids()

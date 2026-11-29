@@ -429,7 +429,12 @@ class TelegramBot:
             )
             return True
         except Exception as err:
-            log.error("发送消息失败: %s", err)
+            err_name = type(err).__name__.lower()
+            err_msg = str(err).lower()
+            if any(k in err_name or k in err_msg for k in ("connect", "timeout", "timed out", "network")):
+                log.debug("网络暂未连通，Telegram 消息发送延后: %s", err)
+            else:
+                log.error("发送消息失败: %s", err)
             return False
 
     def _is_authorized(self, update) -> bool:

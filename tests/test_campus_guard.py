@@ -200,6 +200,8 @@ class CampusGuardTests(unittest.TestCase):
             "Request failed: url=http://10.200.84.3:801/login?user_account=123&user_password=SecretPass123&v=10"
         )
         self.assertNotIn("SecretPass123", sanitized)
+        self.assertNotIn("user_account=123", sanitized)
+        self.assertIn("user_account=******", sanitized)
         self.assertIn("user_password=******", sanitized)
 
         token_sanitized = SensitiveDataFilter.sanitize(
@@ -207,6 +209,28 @@ class CampusGuardTests(unittest.TestCase):
         )
         self.assertNotIn("ABCdefGHIjkLMNopQRsTuVwXyz", token_sanitized)
         self.assertIn("bot12345678:******", token_sanitized)
+
+        # 验证传入 Exception 对象作为 %s 日志参数时也能被彻底脱敏
+        from campus_guard.logging_setup import SanitizingFormatter
+
+        err_obj = RuntimeError(
+            "Max retries exceeded: /login?user_account=20230001&user_password=PlainPwd999&v=1"
+        )
+        record = logging.LogRecord(
+            name="test",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="连接失败: %s",
+            args=(err_obj,),
+            exc_info=None,
+        )
+        SensitiveDataFilter().filter(record)
+        formatted = SanitizingFormatter("%(levelname)s %(message)s").format(record)
+        self.assertNotIn("20230001", formatted)
+        self.assertNotIn("PlainPwd999", formatted)
+        self.assertIn("user_account=******", formatted)
+        self.assertIn("user_password=******", formatted)
 
 
     def test_battery_thresholds_notify_once_and_shutdown_at_20(self):
@@ -1228,6 +1252,38 @@ class CampusGuardTests(unittest.TestCase):
         kwargs = mock_run.call_args.kwargs
         expected_flag = getattr(sys_mod.subprocess, "CREATE_NO_WINDOW", 0x08000000)
         self.assertEqual(kwargs.get("creationflags"), expected_flag)
+
+    def test_try_reconnect_forces_wifi_refresh_on_first_gateway_unreachable(self):
+        """验证即使在首次掉线 (retry_count=0)，只要网关不可达也立即刷新假死 Wi-Fi。"""
+        from campus_guard.battery import BatteryTracker
+        from campus_guard.models import ConnectivitySnapshot, ConnectivityState
+        from campus_guard.network import NetworkMonitor
+
+        monitor = NetworkMonitor(lambda msg: None, BatteryTracker())
+        monitor.retry_count = 0
+        offline_snap = ConnectivitySnapshot(
+            state=ConnectivityState.GATEWAY_DOWN,
+            wifi_ok=True,
+            gateway_ok=False,
+            internet_direct_ok=False,
+            internet_proxy_ok=False,
+            local_ip="10.211.0.100",
+            wifi_info="YADX-STU (85%)",
+            clash_tun=False,
+            reason="校园网网关不可达",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        monitor.last_snapshot = offline_snap
+
+        with (
+            patch("campus_guard.network.reconnect_wifi", return_value=True) as mock_reconn,
+            patch("campus_guard.network.campus_login", return_value=(True, "认证成功")),
+            patch.object(monitor, "probe_connectivity", return_value=offline_snap),
+        ):
+            monitor._try_reconnect()
+            mock_reconn.assert_called_once()
+            self.assertTrue(mock_reconn.call_args.kwargs.get("force", False))
 
 
 if __name__ == "__main__":

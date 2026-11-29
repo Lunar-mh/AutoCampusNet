@@ -23,7 +23,10 @@
   - 过滤 Windows 移动热点虚拟网卡（`本地连接*`、`192.168.137.*` 等），防止重连 Wi-Fi 时提前误判已拿到 IP 而退出等待；
   - 将 `check_internet()` 升级为严格 Captive Portal 204 / 特征正文 / HTTPS 证书并发校验，彻底消除高校未认证前放行 DNS 53 端口导致的假在线漏认证问题；
   - 为 Windows 下 `ping_check()` 补充 `CREATE_NO_WINDOW` 标志，彻底消除后台网关 ICMP 探测偶发闪烁终端黑框的问题。
-- **测试脱敏**：完成 110 项全量单元测试覆盖与测试占位数据脱敏。
+- **日志异常脱敏与断网自愈提速** (`campus_guard/logging_setup.py`、`network.py`)：
+  - 修复 `SensitiveDataFilter` 放过非字符串 `Exception` 日志参数导致 URL 中学号/密码意外落盘的隐患，并新增 `SanitizingFormatter` 对格式化日志输出执行最终兜底脱敏；
+  - 首次检测到校园网网关不可达时立即触发 Wi-Fi 假死刷新，省去对不可达网关空等超时的时间；同时降噪断网瞬间的 Telegram 连通日志。
+- **测试脱敏**：完成 111 项全量单元测试覆盖与测试占位数据脱敏。
 
 ---
 

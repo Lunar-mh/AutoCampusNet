@@ -18,27 +18,27 @@ class SensitiveDataFilter(logging.Filter):
         if record.args:
             if isinstance(record.args, dict):
                 record.args = {
-                    k: self.sanitize(str(v)) if isinstance(v, str) else v
+                    k: v if isinstance(v, (int, float, bool, type(None))) else self.sanitize(str(v))
                     for k, v in record.args.items()
                 }
             elif isinstance(record.args, (list, tuple)):
                 record.args = tuple(
-                    self.sanitize(str(a)) if isinstance(a, str) else a
+                    a if isinstance(a, (int, float, bool, type(None))) else self.sanitize(str(a))
                     for a in record.args
                 )
         return True
 
     @classmethod
     def sanitize(cls, text: str) -> str:
-        # 1. 过滤 URL 参数与键值对中的密码字段
+        # 1. 过滤 URL 参数与键值对中的账号、密码、密钥字段
         text = re.sub(
-            r'((?:user_password|password|pwd|secret|token)=)([^&\s\'"]+)',
+            r'((?:user_account|user_password|password|pwd|secret|token)=)([^&\s\'"]+)',
             r'\1******',
             text,
             flags=re.IGNORECASE,
         )
         text = re.sub(
-            r'((?:user_password|password|pwd|secret|token)"?\s*[:=]\s*["\'])([^"\']+)(["\'])',
+            r'((?:user_account|user_password|password|pwd|secret|token)"?\s*[:=]\s*["\'])([^"\']+)(["\'])',
             r'\1******\3',
             text,
             flags=re.IGNORECASE,
@@ -50,6 +50,13 @@ class SensitiveDataFilter(logging.Filter):
             text,
         )
         return text
+
+
+class SanitizingFormatter(logging.Formatter):
+    """在格式化最终输出文本（含异常堆栈）后再执行一次脱敏兜底。"""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return SensitiveDataFilter.sanitize(super().format(record))
 
 
 def get_logger() -> logging.Logger:
@@ -73,7 +80,7 @@ def setup_logging() -> logging.Logger:
     sensitive_filter = SensitiveDataFilter()
     logger.addFilter(sensitive_filter)
 
-    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    formatter = SanitizingFormatter("%(asctime)s [%(levelname)s] %(message)s")
 
     file_handler = RotatingFileHandler(
         LOG_PATH,
