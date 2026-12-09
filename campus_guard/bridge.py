@@ -58,6 +58,7 @@ class ApiBridge:
         self._tg_bot = tg_bot
         self._window = window
         self._tray_mgr: Any = None
+        self._shutdown_callback: Any = None
         self._force_closing: bool = False
         self._start_time = time.time()
         self._uni_manager = get_university_manager()
@@ -69,6 +70,10 @@ class ApiBridge:
     def set_tray_manager(self, tray_mgr: Any) -> None:
         """设置关联的系统托盘管理器实例，以便完全退出时清理托盘图标。"""
         self._tray_mgr = tray_mgr
+
+    def set_shutdown_callback(self, callback: Any) -> None:
+        """设置纯守护进程模式下的优雅退出回调（如 shutdown_event.set）。"""
+        self._shutdown_callback = callback
 
     def get_state(self) -> dict[str, Any]:
         """获取当前系统、网络、电源与守护状态的完整快照。"""
@@ -544,6 +549,23 @@ class ApiBridge:
             except Exception:
                 pass
 
+    def save_close_action(self, action: str) -> dict[str, Any]:
+        """仅持久化保存窗口关闭行为偏好（tray / exit / ask），供独立 UI 子进程通过 IPC 调用。"""
+        normalized = str(action or "").strip().lower()
+        if normalized not in ("ask", "tray", "exit"):
+            return {"success": False, "message": "无效的关闭行为配置"}
+        try:
+            raw = load_config_raw()
+            raw["close_action"] = normalized
+            encrypted = encrypt_sensitive_fields(raw)
+            save_config_raw(encrypted)
+            update_runtime_config(decrypt_config(raw))
+            log.info("已记住窗口关闭行为偏好: %s", normalized)
+            return {"success": True, "action": normalized, "message": "已保存关闭偏好"}
+        except Exception as err:
+            log.warning("保存关闭偏好失败: %s", err)
+            return {"success": False, "message": f"保存关闭偏好失败: {err}"}
+
     def handle_close_choice(self, action: str, remember: bool = False) -> dict[str, Any]:
         """处理用户在关闭确认弹窗中的选择（最小化至托盘或直接退出程序）。"""
         normalized = str(action or "").strip().lower()
@@ -686,6 +708,12 @@ class ApiBridge:
         if self._window:
             try:
                 self._window.destroy()
+            except Exception:
+                pass
+        if self._shutdown_callback and callable(self._shutdown_callback):
+            try:
+                self._shutdown_callback()
+                return
             except Exception:
                 pass
         if not self._window or threading.current_thread() is threading.main_thread():

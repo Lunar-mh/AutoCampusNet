@@ -285,6 +285,26 @@ def remove_autostart() -> None:
     _remove_legacy_autostart()
 
 
+def _parse_ui_window_args(argv: list[str]) -> tuple[bool, int, int | None]:
+    """解析独立 UI 子进程启动参数: --ui-window --ipc-port <port> [--parent-pid <pid>]。"""
+    if "--ui-window" not in argv:
+        return False, 0, None
+    ipc_port = 0
+    parent_pid: int | None = None
+    for idx, token in enumerate(argv):
+        if token == "--ipc-port" and idx + 1 < len(argv):
+            try:
+                ipc_port = int(argv[idx + 1])
+            except ValueError:
+                ipc_port = 0
+        elif token == "--parent-pid" and idx + 1 < len(argv):
+            try:
+                parent_pid = int(argv[idx + 1])
+            except ValueError:
+                parent_pid = None
+    return True, ipc_port, parent_pid
+
+
 def _run_main() -> None:
     setup_logging()
     if sys.platform == "win32":
@@ -295,60 +315,93 @@ def _run_main() -> None:
         except Exception:
             pass
 
-    log.info("=" * 40)
-    log.info("AutoCampusNet v%s 启动", APP_VERSION)
-    log.info("Python: %s", sys.version)
-    log.info("应用路径: %s", APP_DIR)
+    argv = list(sys.argv[1:])
+    is_ui_child, ipc_port, parent_pid = _parse_ui_window_args(argv)
+    if is_ui_child:
+        from .ipc import IPC_TOKEN_ENV
+        from .ui import run_ui_window_process
 
-    # 启动早期先解除 Windows 下载锁定流（Zone.Identifier），确保后续 pythonnet/WebView2 加载顺畅
-    unblock_motw_files()
-    ensure_frozen_ssl_compat()
+        ipc_token = os.environ.get(IPC_TOKEN_ENV, "").strip()
+        if ipc_port <= 0 or not ipc_token:
+            log.error("UI 子进程缺少有效 IPC 端口或令牌，拒绝启动")
+            return
+        run_ui_window_process(ipc_port=ipc_port, ipc_token=ipc_token, parent_pid=parent_pid)
+        return
 
-    initialize_runtime_config()
-    encrypt_config_file()
-    initialize_runtime_config()
-
-    args = set(sys.argv[1:])
+    args = set(argv)
     if "--diagnose" in args:
+        initialize_runtime_config()
         from .diagnostics import collect_diagnostics, format_diagnostics_text
 
         print(format_diagnostics_text(collect_diagnostics()))
         return
     if "--export-diagnostics" in args:
+        initialize_runtime_config()
         from .diagnostics import export_diagnostic_bundle
 
         bundle_path = export_diagnostic_bundle()
         print(f"脱敏诊断包已生成: {bundle_path}")
         return
 
-    from .notifier import UnifiedNotifier
+    start_minimized = "--minimized" in args
 
-    tracker = BatteryTracker()
-    tg_bot = TelegramBot(None, None, tracker)
-    notifier = UnifiedNotifier(tg_bot)
-    battery = BatteryMonitor(notifier.notify, tracker)
-    network = NetworkMonitor(notifier.notify, tracker)
-    tg_bot.battery = battery
-    tg_bot.network = network
+    from .ipc import SingleInstanceGuard, send_control_to_running_daemon
 
-    if get_config_dict().get("autostart", True):
-        setup_autostart()
+    instance_guard = SingleInstanceGuard()
+    if not instance_guard.acquire():
+        if start_minimized:
+            log.info("检测到已有 AutoCampusNet 守护实例在运行，跳过重复静默启动")
+            return
+        woken = send_control_to_running_daemon("open_ui")
+        if woken:
+            log.info("检测到已有 AutoCampusNet 实例在运行，已唤醒其控制中心窗口")
+        else:
+            log.warning("检测到已有 AutoCampusNet 实例在运行，但本机唤醒通信未响应")
+        return
 
-    monitor_thread = threading.Thread(target=monitor_loop, args=(battery, network), daemon=True)
-    monitor_thread.start()
-    log.info("监控线程已启动")
+    try:
+        log.info("=" * 40)
+        log.info("AutoCampusNet v%s 启动（纯托盘轻量守护模式）", APP_VERSION)
+        log.info("Python: %s", sys.version)
+        log.info("应用路径: %s", APP_DIR)
 
-    tg_bot.ensure_started_in_background()
-    log.info("Telegram Bot 调度检查已完成")
+        # 启动早期先解除 Windows 下载锁定流（Zone.Identifier），确保后续按需启动 UI 子进程顺畅
+        unblock_motw_files()
+        ensure_frozen_ssl_compat()
 
-    start_minimized = "--minimized" in sys.argv[1:]
-    if start_minimized:
-        log.info("检测到 --minimized 参数，以系统托盘静默模式启动")
+        initialize_runtime_config()
+        encrypt_config_file()
+        initialize_runtime_config()
 
-    from .ui import launch_gui
+        from .notifier import UnifiedNotifier
 
-    log.info("启动现代控制中心 Webview 窗口与托盘守护")
-    launch_gui(battery, network, tg_bot, start_minimized=start_minimized)
+        tracker = BatteryTracker()
+        tg_bot = TelegramBot(None, None, tracker)
+        notifier = UnifiedNotifier(tg_bot)
+        battery = BatteryMonitor(notifier.notify, tracker)
+        network = NetworkMonitor(notifier.notify, tracker)
+        tg_bot.battery = battery
+        tg_bot.network = network
+
+        if get_config_dict().get("autostart", True):
+            setup_autostart()
+
+        monitor_thread = threading.Thread(target=monitor_loop, args=(battery, network), daemon=True)
+        monitor_thread.start()
+        log.info("监控线程已启动")
+
+        tg_bot.ensure_started_in_background()
+        log.info("Telegram Bot 调度检查已完成")
+
+        if start_minimized:
+            log.info("检测到 --minimized 参数，以纯托盘零 WebView2 静默模式启动")
+
+        from .ui import launch_gui
+
+        log.info("启动纯托盘守护与按需控制中心管理器")
+        launch_gui(battery, network, tg_bot, start_minimized=start_minimized)
+    finally:
+        instance_guard.release()
 
 
 def main() -> None:

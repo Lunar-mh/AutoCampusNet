@@ -4,6 +4,24 @@
 
 ---
 
+## [2.4.0] - 2026-12-09
+
+### 新增 (Added)
+- **纯托盘轻量守护 + 按需独立 UI 子进程架构** (`campus_guard/ipc.py`、`ui.py`、`runtime.py`、`bridge.py`)：
+  - 将后台守护进程与 Edge WebView2 桌面控制中心彻底进程解耦：开机 `--minimized` 或关窗收起至系统托盘时，主守护进程不加载 `.NET CLR` / `pythonnet` / `WebView2`，保持 **0 个 `msedgewebview2.exe` 进程常驻**，实机常驻内存由 ~453 MB 降至 ~81 MB（私有内存由 ~383 MB 降至 ~56 MB，降幅 **>82%**）；
+  - 点击托盘「打开控制中心」时按需拉起独立 `--ui-window` 子进程，通过仅限本机 `127.0.0.1` 随机端口 + 一次性环境变量 Token（绕过系统代理）的 JSON-RPC 透明代理全部前端 `pywebview.api` 调用；
+  - 点击窗口右上角 `×` 收起至托盘或主界面「静默后台常驻」立即销毁 UI 子进程并 100% 释放 WebView2 内存，点击 `—` 仍保留任务栏最小化秒开体验。
+- **单实例互斥锁与跨进程唤醒** (`campus_guard/ipc.py`、`runtime.py`)：
+  - 新增 Windows Named Mutex（`Local\AutoCampusNet_SingleInstance_Mutex`）单实例保护：开机双自启容灾不再产生重复守护进程，再次双击 `AutoCampusNet.exe` 自动唤醒并前置已有控制中心窗口。
+- **系统托盘动态状态灯与实时悬停摘要** (`campus_guard/tray.py`、`ui.py`)：
+  - 接通后台监控循环每 3 秒同步托盘指示灯颜色（绿=在线 / 黄=断电电池运行 / 红=断网自愈中 / 灰=监测中）与悬停状态摘要（含 Wi-Fi SSID 与电量百分比），内置去重缓存避免无意义重绘。
+
+### 修复 (Fixed)
+- **侧边栏品牌名称完整显示** (`frontend/src/components/Sidebar.tsx`)：适当放宽侧边栏宽度（`w-56`）并优化字距，修复 `AutoCampusNet` 标题在小视口下的截断问题。
+- **回归测试扩充** (`tests/test_ipc_and_ui_process.py`)：新增 6 项涵盖本机 IPC 鉴权/白名单、`RemoteApiBridge` 反射契约、单实例互斥、按需 UI 子进程状态流转及动态托盘缓存的自动化测试，全量单元测试扩充至 124 项全部通过。
+
+---
+
 ## [2.3.3] - 2026-12-09
 
 ### 优化 (Changed)

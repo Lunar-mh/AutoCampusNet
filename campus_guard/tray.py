@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .logging_setup import get_logger
 from .models import GuardState
@@ -62,15 +62,86 @@ def create_tray_icon(color: str, size: int = 64):
     return img
 
 
-class PystrayTrayManager:
-    """基于 pystray 的现代化轻量系统托盘管理器，支持与 Webview 窗口协同。"""
+def build_tray_status(battery: Any = None, network: Any = None) -> tuple[str, str]:
+    """根据当前网络与电源实时状态生成托盘指示灯颜色与悬停摘要（限制 120 字符内）。"""
+    network_ok = getattr(network, "is_online", None) if network is not None else None
+    power_plugged = getattr(battery, "was_plugged", None) if battery is not None else None
+    battery_percent: int | None = None
 
-    def __init__(self, bridge: Any, window: Any = None) -> None:
+    try:
+        import psutil
+
+        bat = psutil.sensors_battery()
+        if bat is not None:
+            battery_percent = int(bat.percent)
+            if power_plugged is None:
+                power_plugged = bool(bat.power_plugged)
+    except Exception:
+        pass
+
+    state = GuardState(
+        network_ok=network_ok,
+        power_plugged=power_plugged,
+        battery_percent=battery_percent,
+    )
+    color = get_tray_color(state)
+
+    if network_ok is True:
+        net_part = "在线"
+    elif network_ok is False:
+        net_part = "断网自愈中"
+    else:
+        net_part = "监测中"
+
+    wifi_part = ""
+    snap = getattr(network, "last_snapshot", None) if network is not None else None
+    wifi_info = str(getattr(snap, "wifi_info", "") or "").strip()
+    if wifi_info and wifi_info not in ("未知", "未连接", "正在识别..."):
+        short_wifi = wifi_info.replace("WiFi: ", "").strip()
+        if short_wifi:
+            wifi_part = short_wifi[:24]
+
+    if battery_percent is not None:
+        if power_plugged is False:
+            power_part = f"电池 {battery_percent}%"
+        elif battery_percent < 100:
+            power_part = f"充电 {battery_percent}%"
+        else:
+            power_part = f"满电 {battery_percent}%"
+    elif power_plugged is False:
+        power_part = "电池供电"
+    else:
+        power_part = "交流供电"
+
+    parts = [f"AutoCampusNet · {net_part}"]
+    if wifi_part:
+        parts.append(wifi_part)
+    parts.append(power_part)
+    tooltip = " | ".join(parts)
+    if len(tooltip) > 120:
+        tooltip = tooltip[:117] + "..."
+    return color, tooltip
+
+
+class PystrayTrayManager:
+    """基于 pystray 的现代化轻量系统托盘管理器，支持纯守护按需窗口与直接 Webview 窗口双模式。"""
+
+    def __init__(
+        self,
+        bridge: Any,
+        window: Any = None,
+        on_open_callback: Callable[[], None] | None = None,
+        on_exit_callback: Callable[[], None] | None = None,
+    ) -> None:
         self.bridge = bridge
         self.window = window
+        self._on_open_callback = on_open_callback
+        self._on_exit_callback = on_exit_callback
         self.icon = None
         self._thread: threading.Thread | None = None
         self._running = False
+        self._last_color: str = ""
+        self._last_tooltip: str = ""
 
     def start(self) -> None:
         try:
@@ -86,8 +157,10 @@ class PystrayTrayManager:
                 MenuItem("退出 AutoCampusNet", self._on_exit),
             )
 
-            initial_icon = create_tray_icon("green")
-            self.icon = pystray.Icon("AutoCampusNet", initial_icon, "AutoCampusNet · 校园网守护", menu=menu)
+            initial_icon = create_tray_icon("gray")
+            self._last_color = "gray"
+            self._last_tooltip = "AutoCampusNet · 校园网守护"
+            self.icon = pystray.Icon("AutoCampusNet", initial_icon, self._last_tooltip, menu=menu)
             self._running = True
 
             def _run():
@@ -105,9 +178,12 @@ class PystrayTrayManager:
     def update_icon(self, color: str, tooltip: str = "") -> None:
         if self.icon and self._running:
             try:
-                self.icon.icon = create_tray_icon(color)
-                if tooltip:
+                if color and color != self._last_color:
+                    self.icon.icon = create_tray_icon(color)
+                    self._last_color = color
+                if tooltip and tooltip != self._last_tooltip:
                     self.icon.title = tooltip
+                    self._last_tooltip = tooltip
             except Exception:
                 pass
 
@@ -121,6 +197,9 @@ class PystrayTrayManager:
                 pass
 
     def _on_open(self, icon, item) -> None:
+        if self._on_open_callback:
+            threading.Thread(target=self._on_open_callback, daemon=True).start()
+            return
         if self.window:
             try:
                 self.window.show()
@@ -146,6 +225,9 @@ class PystrayTrayManager:
             icon.stop()
         except Exception:
             pass
+        if self._on_exit_callback:
+            self._on_exit_callback()
+            return
         if self.bridge:
             self.bridge.close_app()
         else:

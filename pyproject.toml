@@ -1,6 +1,6 @@
 [project]
 name = "autocampusnet"
-version = "2.3.3"
+version = "2.4.0"
 description = "Campus network keepalive and battery monitor for Windows."
 requires-python = ">=3.12,<3.14"
 dependencies = [
