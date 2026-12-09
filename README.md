@@ -8,11 +8,11 @@
 
   <p>
     <a href="https://github.com/Lunar-mh/AutoCampusNet/actions/workflows/ci.yml"><img src="https://github.com/Lunar-mh/AutoCampusNet/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
-    <a href="https://github.com/Lunar-mh/AutoCampusNet/releases/latest"><img src="https://img.shields.io/badge/Release-v2.4.0-2B5797?style=flat-square&logo=github" alt="Release" /></a>
+    <a href="https://github.com/Lunar-mh/AutoCampusNet/releases/latest"><img src="https://img.shields.io/badge/Release-v2.4.1-2B5797?style=flat-square&logo=github" alt="Release" /></a>
     <a href="https://github.com/Lunar-mh/AutoCampusNet/releases"><img src="https://img.shields.io/github/downloads/Lunar-mh/AutoCampusNet/total?style=flat-square&color=1F7A53&label=Downloads" alt="Downloads" /></a>
     <a href="https://github.com/Lunar-mh/AutoCampusNet/stargazers"><img src="https://img.shields.io/github/stars/Lunar-mh/AutoCampusNet?style=flat-square&color=CF8A27&logo=github" alt="Stars" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square&logo=windows" alt="Platform" />
-    <img src="https://img.shields.io/badge/Tests-124%20Passed-1F7A53?style=flat-square" alt="Tests" />
+    <img src="https://img.shields.io/badge/Tests-126%20Passed-1F7A53?style=flat-square" alt="Tests" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="License" /></a>
   </p>
 
@@ -57,7 +57,7 @@
 * **极速自愈与真外网校验**：三态 Captive Portal 204 并发探针，命中校园网 302 门户劫持立即短路进入认证；自动过滤 Windows 移动热点（`192.168.137.*`）与虚拟网卡干扰，首次网关不可达即刷新假死 Wi-Fi。
 * **智能退避与防刷屏**：精准区分网络波动与**账号欠费停机、密码错误、设备超限、受限时段**等业务拒绝；命中后中止无效轰炸并进入 `60s → 300s` 指数退避，失败通知按里程碑降频并附带明确原因。
 * **Clash 代理顺序联动**：仅在校园网打通真实外网后单次幂等拉起 Clash Verge / Mihomo 等客户端，端口就绪后开启系统代理并自动合并校园内网与 `*.edu.cn` 绕过规则。
-* **极轻量纯托盘常驻（内存直降 82%+）**：后台守护与 WebView2 控制中心彻底解耦，静默托盘常驻时 **0 个 `msedgewebview2.exe` 进程、不加载 `.NET CLR`**，关闭窗口至托盘即刻销毁 UI 子进程归零释放约 370 MB 内存；内置单实例互斥防重与托盘绿/黄/红动态状态摘要，消除定位图标闪烁与终端黑框。
+* **极轻量纯托盘常驻（内存直降 82%+ · 热缓存秒开）**：后台守护与 WebView2 控制中心彻底解耦，开机静默常驻时 **0 个 `msedgewebview2.exe` 进程、不加载 `.NET CLR`**；关窗收起至托盘后保留 3 分钟热缓存（期间再次点击托盘 ~0.05s 秒开），空闲超时自动销毁子进程归零释放约 370 MB 内存；内置单实例互斥防重与托盘绿/黄/红动态状态摘要。
 * **宿舍断电保护**：实时监测交流供电切换与剩余电量，支持多梯度低电量预警（50% / 30% / 20%）与可随时取消的安全关机倒计时。
 * **多通道通知与远程控制**：原生支持飞书富文本卡片、钉钉加签免代理直推；Telegram Bot 具备断网静默等待、永不放弃守护、联网秒级唤醒及 18 项双向远程指令。
 
@@ -69,7 +69,7 @@
 
 ## 三步快速上手
 
-1. **下载便携包**：前往 [Releases](https://github.com/Lunar-mh/AutoCampusNet/releases/latest) 下载 `AutoCampusNet-v2.4.0-Windows-x64.zip`（附 `SHA256SUMS.txt` 可选校验完整性）。
+1. **下载便携包**：前往 [Releases](https://github.com/Lunar-mh/AutoCampusNet/releases/latest) 下载 `AutoCampusNet-v2.4.1-Windows-x64.zip`（附 `SHA256SUMS.txt` 可选校验完整性）。
 2. **解压即运行**：解压至任意目录后双击 `AutoCampusNet.exe`（Windows 10/11 原生支持 WebView2，无需安装 Python 或 Node.js；首次启动自动解除下载 `Zone.Identifier` 安全锁定）。
 3. **一键联网守护**：填写校园网账号密码并点击 **「一键极速联网」** 即可自动保存并常驻后台；如需自动开启代理，在 **「核心配置」** 中打开 Clash 联动并点击自动探测即可。
 

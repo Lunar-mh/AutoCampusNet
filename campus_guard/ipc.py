@@ -24,6 +24,8 @@ log = get_logger()
 IPC_TOKEN_ENV = "AUTOCAMPUSNET_IPC_TOKEN"
 IPC_HEADER_TOKEN = "X-AutoCampusNet-Token"
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\AutoCampusNet_SingleInstance_Mutex"
+# 关闭窗口收起至托盘后的热缓存保活时长（秒）：期间再次点击托盘 ~0.05s 秒开，超时自动销毁 UI 子进程归零释放内存
+UI_IDLE_RELEASE_SECONDS = 180
 
 # 仅允许通过本机 IPC 转发给主守护进程 ApiBridge 的白名单方法
 ALLOWED_RPC_METHODS: frozenset[str] = frozenset(
@@ -342,12 +344,16 @@ class DaemonIPCServer:
         bridge: Any,
         on_open_ui: Callable[[], None] | None = None,
         on_shutdown: Callable[[], None] | None = None,
+        on_register_ui: Callable[[int, int], None] | None = None,
+        on_ui_exiting: Callable[[int], None] | None = None,
         token: str | None = None,
         state_path: Path | None = None,
     ) -> None:
         self.bridge = bridge
         self.on_open_ui = on_open_ui
         self.on_shutdown = on_shutdown
+        self.on_register_ui = on_register_ui
+        self.on_ui_exiting = on_ui_exiting
         self.token = token or secrets.token_hex(24)
         self.state_path = state_path
         self._server: ThreadingHTTPServer | None = None
@@ -419,6 +425,19 @@ class DaemonIPCServer:
                         self._send_json(200, {"ok": True, "action": "shutdown"})
                         if parent.on_shutdown:
                             threading.Thread(target=parent.on_shutdown, daemon=True).start()
+                        return
+                    if action == "register_ui":
+                        ui_pid = int(body.get("pid", 0) or 0)
+                        ui_port = int(body.get("ui_port", 0) or 0)
+                        if ui_pid > 0 and ui_port > 0 and parent.on_register_ui:
+                            parent.on_register_ui(ui_pid, ui_port)
+                        self._send_json(200, {"ok": True, "action": "register_ui"})
+                        return
+                    if action == "ui_exiting":
+                        ui_pid = int(body.get("pid", 0) or 0)
+                        if ui_pid > 0 and parent.on_ui_exiting:
+                            parent.on_ui_exiting(ui_pid)
+                        self._send_json(200, {"ok": True, "action": "ui_exiting"})
                         return
                     self._send_json(400, {"ok": False, "error": f"unknown_action: {action}"})
                     return
@@ -506,41 +525,181 @@ def build_ui_subprocess_command(ipc_port: int, parent_pid: int | None = None) ->
     ]
 
 
+class UIChildControlServer:
+    """运行在 UI 子进程内的轻量控制监听服务，用于主守护 ~0.05s 秒级唤醒隐藏窗口或优雅关闭子进程。"""
+
+    def __init__(
+        self,
+        token: str,
+        on_show: Callable[[], None] | None = None,
+        on_quit: Callable[[], None] | None = None,
+    ) -> None:
+        self.token = token
+        self.on_show = on_show
+        self.on_quit = on_quit
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+
+    def start(self) -> int:
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_POST(self) -> None:  # noqa: N802
+                provided = str(self.headers.get(IPC_HEADER_TOKEN, "") or "")
+                if not provided or not hmac.compare_digest(provided, parent.token):
+                    self._send_json(403, {"ok": False, "error": "unauthorized"})
+                    return
+                if self.path != "/ui_control":
+                    self._send_json(404, {"ok": False, "error": "not_found"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+                    body = json.loads(raw) if raw else {}
+                    action = str(body.get("action", "")).strip().lower()
+                except Exception as err:
+                    self._send_json(400, {"ok": False, "error": str(err)})
+                    return
+
+                if action == "show":
+                    if parent.on_show:
+                        threading.Thread(target=parent.on_show, daemon=True).start()
+                    self._send_json(200, {"ok": True, "action": "show"})
+                    return
+                if action == "quit":
+                    self._send_json(200, {"ok": True, "action": "quit"})
+                    if parent.on_quit:
+                        threading.Thread(target=parent.on_quit, daemon=True).start()
+                    return
+                self._send_json(400, {"ok": False, "error": f"unknown_action: {action}"})
+
+        class _SilentServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self._server = _SilentServer(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.25},
+            daemon=True,
+            name="UIChildControlServer",
+        )
+        self._thread.start()
+        return self.port
+
+    def stop(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
+
+
 class UIProcessManager:
-    """按需拉起与回收独立 WebView2 桌面控制中心子进程，后台静默常驻时保持 0 个 WebView2 进程。"""
+    """按需拉起、秒级唤醒热缓存与超时回收独立 WebView2 控制中心子进程。"""
 
     def __init__(self, ipc_port: int, ipc_token: str) -> None:
         self.ipc_port = int(ipc_port)
         self.ipc_token = ipc_token
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[Any] | None = None
+        self._ui_port: int = 0
+        self._spawned_at: float = 0.0
 
     def is_running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
 
+    def register_ui(self, pid: int, ui_port: int) -> None:
+        """记录活跃 UI 子进程的本地控制端口，支持后续 0.05s 秒级唤醒。"""
+        with self._lock:
+            if self._proc is not None and self._proc.pid == int(pid) and self._proc.poll() is None:
+                self._ui_port = int(ui_port)
+                log.debug("已登记控制中心 UI 子进程热唤醒端口: PID=%d, port=%d", pid, ui_port)
+
+    def mark_exiting(self, pid: int) -> None:
+        """收到 UI 子进程正在退出报备后立即摘除句柄，杜绝退出收尾期间再点托盘无响应。"""
+        with self._lock:
+            if self._proc is not None and self._proc.pid == int(pid):
+                self._proc = None
+                self._ui_port = 0
+                self._spawned_at = 0.0
+
     def open_or_focus(self) -> bool:
-        """若控制中心窗口已打开则前置；否则按需拉起全新 UI 子进程。"""
+        """若控制中心窗口存在（含热缓存隐藏态）则秒级显示前置；否则按需拉起全新 UI 子进程。"""
+        existing_pid: int | None = None
+        existing_port: int = 0
+        spawn_age: float = 999.0
+
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
-                pid = self._proc.pid
-                log.info("控制中心窗口已存在 (PID=%d)，正在恢复并前置显示", pid)
-                focus_pid_window(pid)
-                return True
+                existing_pid = self._proc.pid
+                existing_port = self._ui_port
+                spawn_age = time.monotonic() - self._spawned_at
 
+        # 1. 若已登记热唤醒端口，优先通过本机回环瞬间唤醒（支持隐藏态 0.05s 秒开）
+        if existing_pid is not None and existing_port > 0:
+            try:
+                res = ipc_request(existing_port, self.ipc_token, "/ui_control", {"action": "show"}, timeout=1.0)
+                if res.get("ok"):
+                    log.info("已秒级唤醒热缓存控制中心窗口 (PID=%d)", existing_pid)
+                    focus_pid_window(existing_pid)
+                    return True
+            except Exception as err:
+                log.debug("热唤醒 UI 子进程 (PID=%d) 失败，准备检测窗口或重建: %s", existing_pid, err)
+
+        # 2. 若未登记端口或刚热唤醒失败，检查窗口是否存在或尚处于冷启动保护窗口内
+        if existing_pid is not None:
+            if focus_pid_window(existing_pid):
+                log.info("控制中心窗口已存在 (PID=%d)，已恢复并前置显示", existing_pid)
+                return True
+            if existing_port == 0 and spawn_age < 3.0:
+                log.debug("控制中心 UI 子进程 (PID=%d) 正在启动中，跳过重复拉起", existing_pid)
+                return True
+            # 超过初始化窗口仍找不到窗口句柄且热控制失败 -> 说明旧进程正在退出或僵死，清理后立即重建
+            with self._lock:
+                if self._proc is not None and self._proc.pid == existing_pid:
+                    self._proc = None
+                    self._ui_port = 0
+                    self._spawned_at = 0.0
+
+        # 3. 拉起全新 UI 子进程
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return True
             cmd = build_ui_subprocess_command(self.ipc_port, os.getpid())
             env = os.environ.copy()
             env[IPC_TOKEN_ENV] = self.ipc_token
             try:
                 proc = subprocess.Popen(cmd, env=env, close_fds=(sys.platform != "win32"))
                 self._proc = proc
+                self._ui_port = 0
+                self._spawned_at = time.monotonic()
                 log.info("已按需拉起独立控制中心 UI 子进程 (PID=%d)", proc.pid)
             except Exception as err:
                 log.error("拉起控制中心 UI 子进程失败: %s", err)
                 self._proc = None
+                self._ui_port = 0
                 return False
 
-        # 后台轻量等待子进程退出，便于及时清理句柄并记录内存释放日志
         threading.Thread(
             target=self._reap_process,
             args=(proc,),
@@ -559,12 +718,24 @@ class UIProcessManager:
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
+                    self._ui_port = 0
+                    self._spawned_at = 0.0
 
     def close_ui(self, wait_timeout: float = 1.5) -> None:
         """在主守护退出时确保 UI 子进程随之退出，不残留孤儿窗口。"""
         with self._lock:
             proc = self._proc
+            ui_port = self._ui_port
+        if ui_port > 0:
+            try:
+                ipc_request(ui_port, self.ipc_token, "/ui_control", {"action": "quit"}, timeout=0.8)
+            except Exception:
+                pass
         if proc is None or proc.poll() is not None:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                    self._ui_port = 0
             return
         try:
             proc.wait(timeout=wait_timeout)
@@ -583,6 +754,8 @@ class UIProcessManager:
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
+                    self._ui_port = 0
+                    self._spawned_at = 0.0
 
 
 class RemoteApiBridge:
@@ -592,10 +765,19 @@ class RemoteApiBridge:
     业务接口透明经本机回环 IPC 转发给主守护进程，窗口收起/销毁在子进程本地即时完成。
     """
 
-    def __init__(self, ipc_port: int, ipc_token: str, window: Any = None) -> None:
+    def __init__(
+        self,
+        ipc_port: int,
+        ipc_token: str,
+        window: Any = None,
+        on_hide_to_tray: Callable[[], None] | None = None,
+        on_before_exit: Callable[[], None] | None = None,
+    ) -> None:
         self._ipc_port = int(ipc_port)
         self._ipc_token = ipc_token
         self._window = window
+        self._on_hide_to_tray = on_hide_to_tray
+        self._on_before_exit = on_before_exit
         self._force_closing: bool = False
 
     def set_window(self, window: Any) -> None:
@@ -613,9 +795,12 @@ class RemoteApiBridge:
             raise RuntimeError(str(res.get("error", "IPC 调用失败")))
         return res.get("result")
 
-    def _send_control(self, action: str, timeout: float = 3.0) -> bool:
+    def _send_control(self, action: str, timeout: float = 3.0, extra: dict[str, Any] | None = None) -> bool:
         try:
-            res = ipc_request(self._ipc_port, self._ipc_token, "/control", {"action": action}, timeout=timeout)
+            payload: dict[str, Any] = {"action": action}
+            if extra:
+                payload.update(extra)
+            res = ipc_request(self._ipc_port, self._ipc_token, "/control", payload, timeout=timeout)
             return bool(res.get("ok"))
         except Exception as err:
             log.debug("向主守护发送控制指令 %s 失败: %s", action, err)
@@ -623,6 +808,11 @@ class RemoteApiBridge:
 
     def _destroy_local_window(self) -> None:
         self._force_closing = True
+        if self._on_before_exit:
+            try:
+                self._on_before_exit()
+            except Exception:
+                pass
         if self._window is not None:
             try:
                 self._window.destroy()
@@ -709,13 +899,16 @@ class RemoteApiBridge:
     # ---------------- 本地窗口销毁与主守护协同控制 ----------------
 
     def minimize_to_tray(self) -> None:
-        """收起控制中心至系统托盘：直接销毁当前 UI 子进程窗口以彻底释放 WebView2 内存。"""
+        """收起控制中心至系统托盘：优先进入热缓存隐藏态（超时自动销毁释放内存），否则立即销毁窗口。"""
+        if self._on_hide_to_tray:
+            threading.Timer(0.03, self._on_hide_to_tray).start()
+            return
         log.info("收起控制中心至系统托盘，正在销毁 UI 子进程释放 WebView2 内存")
         self._force_closing = True
         threading.Timer(0.05, self._destroy_local_window).start()
 
     def handle_close_choice(self, action: str, remember: bool = False) -> dict[str, Any]:
-        """处理前端关闭选择弹窗：tray 仅销毁本 UI 子进程；exit 通知主守护完全退出。"""
+        """处理前端关闭选择弹窗：tray 收起至托盘（热缓存+自动释放）；exit 通知主守护完全退出。"""
         normalized = str(action or "").strip().lower()
         if normalized not in ("tray", "exit"):
             return {"success": False, "message": "无效的关闭操作"}
@@ -727,6 +920,9 @@ class RemoteApiBridge:
                 log.warning("保存关闭偏好失败: %s", err)
 
         if normalized == "tray":
+            if self._on_hide_to_tray:
+                threading.Timer(0.05, self._on_hide_to_tray).start()
+                return {"success": True, "action": "tray", "message": "已收起至系统托盘"}
             log.info("用户选择最小化到系统托盘，即将销毁 UI 子进程释放内存")
             self._force_closing = True
             threading.Timer(0.08, self._destroy_local_window).start()
@@ -753,7 +949,9 @@ __all__ = [
     "RemoteApiBridge",
     "SINGLE_INSTANCE_MUTEX_NAME",
     "SingleInstanceGuard",
+    "UIChildControlServer",
     "UIProcessManager",
+    "UI_IDLE_RELEASE_SECONDS",
     "build_ui_subprocess_command",
     "cleanup_ipc_state",
     "focus_pid_window",

@@ -316,16 +316,10 @@ def _run_main() -> None:
             pass
 
     argv = list(sys.argv[1:])
-    is_ui_child, ipc_port, parent_pid = _parse_ui_window_args(argv)
-    if is_ui_child:
-        from .ipc import IPC_TOKEN_ENV
-        from .ui import run_ui_window_process
+    if "--ui-window" in argv:
+        from .ui import run_ui_child_entrypoint
 
-        ipc_token = os.environ.get(IPC_TOKEN_ENV, "").strip()
-        if ipc_port <= 0 or not ipc_token:
-            log.error("UI 子进程缺少有效 IPC 端口或令牌，拒绝启动")
-            return
-        run_ui_window_process(ipc_port=ipc_port, ipc_token=ipc_token, parent_pid=parent_pid)
+        run_ui_child_entrypoint(argv)
         return
 
     args = set(argv)

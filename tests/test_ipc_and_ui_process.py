@@ -16,6 +16,7 @@ from campus_guard.ipc import (
     DaemonIPCServer,
     RemoteApiBridge,
     SingleInstanceGuard,
+    UIChildControlServer,
     UIProcessManager,
     build_ui_subprocess_command,
     ipc_request,
@@ -227,6 +228,70 @@ class TestIpcAndUiProcess(unittest.TestCase):
             self.assertEqual(mock_icon.call_count, 1)
             mgr.update_icon("red", "tip-2")
             self.assertEqual(mock_icon.call_count, 2)
+
+    def test_ui_child_hot_wakeup_and_mark_exiting_respawn(self) -> None:
+        """验证热缓存隐藏态秒级唤醒、错误 Token 拦截，以及退出报备后立即重拉不再失灵。"""
+        shown = threading.Event()
+        quitted = threading.Event()
+        token = "hot-wakeup-token"
+        ctrl = UIChildControlServer(token=token, on_show=shown.set, on_quit=quitted.set)
+        ctrl_port = ctrl.start()
+        try:
+            # 错误 Token 拒绝
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                ipc_request(ctrl_port, "wrong", "/ui_control", {"action": "show"})
+            self.assertEqual(ctx.exception.code, 403)
+
+            mgr = UIProcessManager(ipc_port=54321, ipc_token=token)
+            fake_proc = MagicMock()
+            fake_proc.pid = 77889
+            fake_proc.poll.return_value = None
+            proc_done = threading.Event()
+            fake_proc.wait.side_effect = lambda timeout=None: (proc_done.wait(timeout), 0)[1]
+
+            with (
+                patch("campus_guard.ipc.subprocess.Popen", return_value=fake_proc) as mock_popen,
+                patch("campus_guard.ipc.focus_pid_window", return_value=True),
+            ):
+                self.assertTrue(mgr.open_or_focus())
+                mgr.register_ui(77889, ctrl_port)
+
+                # 再次打开直接走热唤醒，不重新 Popen
+                self.assertTrue(mgr.open_or_focus())
+                self.assertEqual(mock_popen.call_count, 1)
+                self.assertTrue(shown.wait(timeout=2.0))
+
+                # 收到 ui_exiting 报备后，即使旧进程尚未完全 wait 结束，再点托盘也能立即重建新进程
+                mgr.mark_exiting(77889)
+                fake_proc2 = MagicMock()
+                fake_proc2.pid = 77890
+                fake_proc2.poll.return_value = None
+                fake_proc2.wait.side_effect = lambda timeout=None: (time.sleep(0.05), 0)[1]
+                mock_popen.return_value = fake_proc2
+                self.assertTrue(mgr.open_or_focus())
+                self.assertEqual(mock_popen.call_count, 2)
+                proc_done.set()
+
+            # quit 指令验证
+            res_q = ipc_request(ctrl_port, token, "/ui_control", {"action": "quit"})
+            self.assertTrue(res_q.get("ok"))
+            self.assertTrue(quitted.wait(timeout=2.0))
+        finally:
+            ctrl.stop()
+
+    def test_ui_child_entrypoint_avoids_heavy_backend_imports(self) -> None:
+        """验证独立 UI 子进程入口不导入 telegram/httpx/cryptography/requests/psutil/PIL 等重型后台库。"""
+        import subprocess
+        import sys
+
+        code = (
+            "import sys; "
+            "from campus_guard.ui import run_ui_child_entrypoint; "
+            "heavy = [m for m in ('telegram', 'httpx', 'cryptography', 'requests', 'psutil', 'PIL', 'pystray') if m in sys.modules]; "
+            "print(','.join(heavy))"
+        )
+        out = subprocess.check_output([sys.executable, "-c", code], text=True).strip()
+        self.assertEqual(out, "", f"UI 子进程入口意外导入了后台重型模块: {out}")
 
 
 if __name__ == "__main__":

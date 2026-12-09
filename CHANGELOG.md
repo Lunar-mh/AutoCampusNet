@@ -4,6 +4,21 @@
 
 ---
 
+## [2.4.1] - 2026-12-09
+
+### 优化 (Changed)
+- **独立 UI 子进程冷启动大幅提速** (`campus_guard.pyw`、`campus_guard/__init__.py`、`ui.py`)：
+  - 为 `--ui-window` 独立控制中心子进程建立极早快路径，并将 `campus_guard/__init__.py` 与 `ui._SETTINGS_SCHEMA` 改为 PEP 562 按需懒加载，彻底免除 UI 子进程启动时导入 `telegram`、`httpx`、`cryptography`、`requests`、`psutil`、`PIL`、`pystray` 等后台重型依赖，同时跳过重复的 `unblock_motw_files()` 全目录扫描。
+- **关窗热缓存 0.05s 秒开 + 3 分钟空闲自动释放内存** (`campus_guard/ipc.py`、`ui.py`)：
+  - 新增 UI 子进程轻量本地热控端口 `UIChildControlServer`，收起窗口至托盘后先隐藏保活 3 分钟（期间再次点击托盘 ~0.05s 瞬间唤醒），超过 3 分钟无操作自动销毁 UI 子进程归零释放 ~370 MB WebView2 内存，兼顾极速体验与长期省内存。
+
+### 修复 (Fixed)
+- **修复关窗退出 2.5 秒拖尾导致立即重开托盘无响应的问题** (`campus_guard/ipc.py`、`ui.py`)：
+  - UI 子进程退出前主动向主守护报备 `ui_exiting` 立即摘除旧句柄，并在 `webview.start()` 结束与日志刷盘后采用 `os._exit(0)` 秒级归还内存，彻底消除 WinForms/WebView2 销毁拖尾；`UIProcessManager.open_or_focus()` 在热唤醒和窗口前置均失败时自动兜底重建子进程。
+- **回归测试扩充** (`tests/test_ipc_and_ui_process.py`)：新增热唤醒/退出报备重建测试及 UI 子进程零重型后台库导入守卫，全量单元测试扩充至 126 项全部通过。
+
+---
+
 ## [2.4.0] - 2026-12-09
 
 ### 新增 (Added)

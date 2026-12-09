@@ -97,7 +97,7 @@ const MOCK_STATE: StateData = {
   university_name: "延安大学 (默认 · Dr.COM)",
   auth_protocol: "DRCOM",
   campus_account: "20240901001",
-  version: "2.4.0",
+  version: "2.4.1",
 };
 
 function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
