@@ -379,32 +379,55 @@ def check_campus_gateway() -> bool:
     return False
 
 
-def _probe_captive_204(url: str, mode: str, timeout: float = 1.5) -> bool:
-    """严格校验标准外网无劫持连通性探针（不经过本地代理且禁止重定向，杜绝未认证校园网假在线）。"""
+def _probe_captive_status(url: str, mode: str, timeout: float = 1.5) -> str:
+    """严格校验标准外网无劫持连通性探针（不经过本地代理且禁止重定向）。
+    返回值:
+    - 'online': 外网直连畅通且无门户劫持
+    - 'captive': 明确检测到校园网门户 3xx 重定向或伪 200 登录页
+    - 'error': 超时、断网或非预期状态码
+    """
     try:
         session = requests.Session()
         session.trust_env = False
         resp = session.get(url, allow_redirects=False, timeout=timeout)
         if mode == "204":
-            return resp.status_code == 204
+            if resp.status_code == 204:
+                return "online"
+            if 300 <= resp.status_code < 400 or resp.status_code == 200:
+                return "captive"
+            return "error"
         if mode == "msft":
-            return resp.status_code == 200 and resp.text.strip() == "Microsoft Connect Test"
+            if resp.status_code == 200 and resp.text.strip() == "Microsoft Connect Test":
+                return "online"
+            if 300 <= resp.status_code < 400 or resp.status_code == 200:
+                return "captive"
+            return "error"
         if mode == "apple":
             body_lower = resp.text.lower()
             portal_markers = ("eportal", "drcom", "login", "portal")
-            return (
+            if (
                 resp.status_code == 200
                 and "Success" in resp.text
                 and not any(m in body_lower for m in portal_markers)
-            )
+            ):
+                return "online"
+            if 300 <= resp.status_code < 400 or resp.status_code == 200:
+                return "captive"
+            return "error"
     except Exception:
-        return False
-    return False
+        return "error"
+    return "error"
+
+
+def _probe_captive_204(url: str, mode: str, timeout: float = 1.5) -> bool:
+    """严格校验标准外网无劫持连通性探针（不经过本地代理且禁止重定向，杜绝未认证校园网假在线）。"""
+    return _probe_captive_status(url, mode, timeout=timeout) == "online"
 
 
 def check_internet() -> bool:
     """并发直连校验真实外网连通性：采用 Captive Portal 204/特征正文与严格 HTTPS 校验证书，
     彻底避免高校未认证前放行 DNS 53 端口造成的假在线误判。
+    若 Captive 探针已明确检测到校园网门户拦截，立即短路返回 False，免去多余 HTTPS 超时等待。
     """
     import concurrent.futures
 
@@ -413,14 +436,21 @@ def check_internet() -> bool:
         ("http://www.msftconnecttest.com/connecttest.txt", "msft"),
         ("http://captive.apple.com/hotspot-detect.html", "apple"),
     )
+    saw_captive = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as executor:
-        futures = [executor.submit(_probe_captive_204, url, mode, 1.5) for url, mode in probes]
+        futures = [executor.submit(_probe_captive_status, url, mode, 1.5) for url, mode in probes]
         try:
             for fut in concurrent.futures.as_completed(futures, timeout=2.0):
-                if fut.result():
+                status = fut.result()
+                if status == "online":
                     return True
+                if status == "captive":
+                    saw_captive = True
         except Exception:
             pass
+
+    if saw_captive:
+        return False
 
     # 严格 HTTPS 兜底探针：未认证校园网劫持 HTTPS 必定证书校验失败或连接被拒
     try:
@@ -451,7 +481,23 @@ def is_wifi_link_up() -> bool:
 
 _wlan_cache: tuple[float, str, int] = (0.0, "未知", -1)
 _wlan_sig_cache: tuple[bool, str] | None = None
+_last_connected_wifi: tuple[float, str] = (0.0, "")
 WLAN_CACHE_TTL = 120.0  # 兼容旧配置常量；稳态下由网卡状态签名锁定，零触发 Windows 定位服务
+_TRANSIENT_WIFI_MARKERS = (
+    "正在识别",
+    "identifying",
+    "unidentified",
+    "无 internet",
+    "no internet",
+)
+
+
+def _is_transient_wifi_name(name: str) -> bool:
+    """判断是否为 Windows NLA 刚连接 Wi-Fi 时的过渡期占位名称（不得锁死永久签名缓存）。"""
+    cleaned = str(name or "").strip().lower()
+    if not cleaned or cleaned in ("未知", "未连接", "网络", "network"):
+        return True
+    return any(marker in cleaned for marker in _TRANSIENT_WIFI_MARKERS)
 
 
 def _get_wlan_signature() -> tuple[bool, str, str]:
@@ -582,6 +628,16 @@ def _fetch_wlan_interfaces(force: bool = False) -> tuple[str, int]:
                 first_line = raw_out.splitlines()[0].strip()
                 if first_line and "：" not in first_line and ":" not in first_line:
                     clean_name = _clean_nla_profile_name(first_line)
+                    if _is_transient_wifi_name(clean_name):
+                        recent_at, recent_ssid = _last_connected_wifi
+                        if recent_ssid and (now - recent_at) <= 60.0:
+                            info = f"{recent_ssid} (已连接)"
+                        else:
+                            info = f"{clean_name} (已连接)"
+                        # 过渡态仅使用 2 秒短缓存，禁止锁死永久签名，待 NLA 就绪后自动刷新
+                        _wlan_cache = (now - WLAN_CACHE_TTL + 2.0, info, 100)
+                        _wlan_sig_cache = None
+                        return info, 100
                     info = f"{clean_name} (已连接)"
                     _wlan_cache = (now, info, 100)
                     _wlan_sig_cache = sig
@@ -718,7 +774,7 @@ def reconnect_wifi(ssid: str = "", force: bool = False) -> bool:
         log.warning("未找到可供连接的 Wi-Fi 配置文件")
         return False
 
-    global _wlan_cache, _wlan_sig_cache
+    global _wlan_cache, _wlan_sig_cache, _last_connected_wifi
     # 强力刷新假死网卡时，若当前仍处于关联状态，先断开假死关联再重新握手
     if force and sys.platform == "win32" and is_wifi_link_up():
         try:
@@ -764,6 +820,7 @@ def reconnect_wifi(ssid: str = "", force: bool = False) -> bool:
                         and not ip.startswith("169.254.")
                         and not ip.startswith("192.168.137.")
                     ):
+                        _last_connected_wifi = (time.time(), actual_profile)
                         log.info("Wi-Fi 连接成功并已获得 IP: %s (IP=%s)", actual_profile, ip)
                         return True
                 log.warning("Wi-Fi 连接超时未获取到有效 IP，尝试下一个候选配置: %s", actual_profile)

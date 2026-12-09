@@ -180,6 +180,8 @@ class ApiBridge:
             save_config_raw(encrypted)
             decrypted = decrypt_config(raw)
             update_runtime_config(decrypted)
+            if self._network and hasattr(self._network, "reset_backoff"):
+                self._network.reset_backoff()
 
             # 实时同步 Windows 开机自启注册表与静默托盘参数
             try:
@@ -219,6 +221,8 @@ class ApiBridge:
     def auth_campus(self) -> dict[str, Any]:
         """手动请求校园网登录认证。"""
         try:
+            if self._network and hasattr(self._network, "reset_backoff"):
+                self._network.reset_backoff()
             ok, msg = campus_login()
             if self._network and hasattr(self._network, "record_event"):
                 self._network.record_event(f"手动认证: {msg}")
@@ -319,6 +323,8 @@ class ApiBridge:
 
             save_config_raw(encrypt_sensitive_fields(cfg))
             update_runtime_config(decrypt_config(cfg))
+            if self._network and hasattr(self._network, "reset_backoff"):
+                self._network.reset_backoff()
 
             # 立即触发一次认证
             ok, msg = campus_login()
@@ -362,6 +368,8 @@ class ApiBridge:
 
             save_config_raw(encrypt_sensitive_fields(cfg))
             update_runtime_config(decrypt_config(cfg))
+            if self._network and hasattr(self._network, "reset_backoff"):
+                self._network.reset_backoff()
 
             # 若 Wi-Fi 未连接或尚无有效局域网 IP，先自动拉起校园 Wi-Fi
             if not is_wifi_link_up() or get_local_ip() == "未知":

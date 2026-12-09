@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .auth import campus_login, campus_logout
-from .bot_health import register_bot_health_check
+from .bot_health import register_bot_health_check, register_bot_wake_event
 from .config import SENSITIVE_FIELDS, get_config_dict, load_config_raw, update_runtime_config
 from .logging_setup import get_logger
 from .models import NetworkMode
@@ -96,6 +96,8 @@ class TelegramBot:
         self._consecutive_probe_failures = 0
         self._last_restart_attempt = 0.0
         self._restart_cooldown_seconds = 120.0
+        self._force_wake_cooldown_seconds = 5.0
+        self._wake_event = threading.Event()
         self._bot_lock = threading.Lock()
         self._bot_thread: threading.Thread | None = None
         self._stop_requested: bool = False
@@ -116,7 +118,20 @@ class TelegramBot:
 
         return Application.builder().token(self._config()["telegram_bot_token"]).build()
 
-    async def _health_check(self) -> None:
+    async def _sleep_interruptible(self, seconds: float) -> bool:
+        """可被停止请求或网络恢复事件随时唤醒的异步等待。返回 False 表示已请求停止。"""
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while not self._stop_requested:
+            if self._wake_event.is_set():
+                self._wake_event.clear()
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(0.25, remaining))
+        return False
+
+    async def _health_check(self, force_wake: bool = False) -> None:
         if not self.app or not self._ready:
             return
 
@@ -128,7 +143,8 @@ class TelegramBot:
         updater = getattr(self.app, "updater", None)
         if updater is not None and not getattr(updater, "running", False):
             now = time.time()
-            if now - self._last_restart_attempt < self._restart_cooldown_seconds:
+            cooldown = self._force_wake_cooldown_seconds if force_wake else self._restart_cooldown_seconds
+            if now - self._last_restart_attempt < cooldown:
                 log.debug("Bot polling 处于静默冷却期，暂缓重启 (距离上次尝试 %.0fs)", now - self._last_restart_attempt)
                 return
             log.warning("Bot polling 循环未在运行，尝试重新拉起")
@@ -214,15 +230,29 @@ class TelegramBot:
 
         self._stop_requested = False
         self._ready = False
+        self._wake_event.clear()
+        register_bot_wake_event(self._wake_event)
         self.app = self._build_app()
         self._register_handlers()
         self.loop = asyncio.get_running_loop()
 
         log.info("Telegram Bot 启动中...")
         try:
-            for attempt in range(30):
-                if self._stop_requested:
-                    return
+            # 刚开机时若网络监视器尚处于初始探测期，给予短暂缓冲窗口以等待首次网络结果，减少开机抢跑告警
+            if self.network is not None and self.network.is_online is None:
+                await self._sleep_interruptible(2.0)
+
+            fail_count = 0
+            waiting_logged = False
+            while not self._stop_requested:
+                if self.network is not None and self.network.is_online is False:
+                    if not waiting_logged:
+                        log.info("当前网络尚未连通，Telegram Bot 等待网络恢复后自动启动...")
+                        waiting_logged = True
+                    await self._sleep_interruptible(10.0)
+                    continue
+
+                waiting_logged = False
                 try:
                     await self.app.initialize()
                     await self.app.start()
@@ -231,15 +261,24 @@ class TelegramBot:
                 except Exception as err:
                     if self._stop_requested:
                         return
-                    if attempt < 29:
-                        log.warning("Bot 初始化失败（第%d次），10秒后重试: %s", attempt + 1, err)
-                        await self._cleanup_app_instance(self.app)
-                        self.app = self._build_app()
-                        self._register_handlers(self.app)
-                        await asyncio.sleep(10)
+                    await self._cleanup_app_instance(self.app)
+                    self.app = self._build_app()
+                    self._register_handlers(self.app)
+
+                    if self.network is not None and self.network.is_online is False:
+                        log.debug("网络已离线，暂停 Bot 初始化重试待恢复后唤醒: %s", err)
                         continue
-                    log.error("Bot 初始化失败30次，放弃: %s", err)
-                    return
+
+                    fail_count += 1
+                    delay = min(60, 10 * (2 ** min(fail_count - 1, 3)))
+                    if fail_count <= 3 or fail_count % 10 == 0:
+                        log.warning("Bot 初始化失败（第%d次），%d秒后重试: %s", fail_count, delay, err)
+                    else:
+                        log.debug("Bot 初始化失败（第%d次），%d秒后重试: %s", fail_count, delay, err)
+                    await self._sleep_interruptible(delay)
+
+            if self._stop_requested:
+                return
 
             try:
                 await self.app.bot.set_my_commands([
@@ -299,12 +338,14 @@ class TelegramBot:
     async def _shutdown_app(self) -> None:
         self._stop_requested = True
         self._ready = False
+        self._wake_event.set()
         await self._cleanup_app_instance(self.app)
 
     def stop_sync(self, timeout: float = 5.0) -> None:
         """从同步线程请求停止运行中的 Telegram Bot 并等待线程退出。"""
         self._stop_requested = True
         self._ready = False
+        self._wake_event.set()
         loop = self.loop
         if loop is not None and not loop.is_closed():
             try:
@@ -393,10 +434,19 @@ class TelegramBot:
             asyncio.run_coroutine_threadsafe(self._send_or_queue(text), self.loop)
         else:
             self._queue_message(text)
-            log.info("消息已排队（Bot 未就绪）: %s", text[:50])
+            single_line = " | ".join(line.strip() for line in text.splitlines() if line.strip())
+            preview = (single_line[:77] + "...") if len(single_line) > 80 else single_line
+            log.info("消息已排队（Bot 未就绪）: %s", preview)
 
     def _queue_message(self, text: str) -> None:
         if text in self._message_queue:
+            return
+        if (
+            text.startswith("❌ 校园网重连失败")
+            and self._message_queue
+            and self._message_queue[-1].startswith("❌ 校园网重连失败")
+        ):
+            self._message_queue[-1] = text
             return
         self._message_queue.append(text)
         if len(self._message_queue) > self._max_message_queue:

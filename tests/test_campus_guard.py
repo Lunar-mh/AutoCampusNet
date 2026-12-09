@@ -1285,6 +1285,300 @@ class CampusGuardTests(unittest.TestCase):
             mock_reconn.assert_called_once()
             self.assertTrue(mock_reconn.call_args.kwargs.get("force", False))
 
+    def test_non_retryable_auth_error_stops_burst_and_backs_off(self):
+        """验证欠费停机/密码错误等不可自愈拒绝时：单轮不重试 3 次、进入 60s+ 退避且通知降频附带原因。"""
+        import time
+        from campus_guard.auth import is_non_retryable_auth_error
+        from campus_guard.battery import BatteryTracker
+        from campus_guard.models import ConnectivitySnapshot, ConnectivityState
+        from campus_guard.network import NetworkMonitor
+
+        self.assertTrue(is_non_retryable_auth_error("您的账号已停机，造成停机的可能原因：\n  1、用户欠费停机"))
+        self.assertTrue(is_non_retryable_auth_error("密码错误 (512)"))
+        self.assertFalse(is_non_retryable_auth_error("连接延安大学认证网关服务器超时，请检查校园 Wi-Fi 信号"))
+
+        notifications = []
+        monitor = NetworkMonitor(notifications.append, BatteryTracker())
+        offline_snap = ConnectivitySnapshot(
+            state=ConnectivityState.INTERNET_DOWN,
+            wifi_ok=True,
+            gateway_ok=True,
+            internet_direct_ok=False,
+            internet_proxy_ok=False,
+            local_ip="10.211.208.251",
+            wifi_info="YADX-STU (已连接)",
+            clash_tun=False,
+            reason="直连外网不通，可能需要重新认证校园网",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        monitor.last_snapshot = offline_snap
+        stop_msg = "您的账号已停机，造成停机的可能原因：\n  1、用户欠费停机"
+
+        with (
+            patch("campus_guard.network.campus_login", return_value=(False, stop_msg)) as mock_login,
+            patch.object(monitor, "probe_connectivity", return_value=offline_snap),
+            patch.object(monitor, "_wait", return_value=False),
+        ):
+            monitor._try_reconnect()
+            self.assertEqual(mock_login.call_count, 1)
+            self.assertTrue(monitor._non_retryable_error)
+            self.assertEqual(monitor._non_retryable_streak, 1)
+            self.assertEqual(len(notifications), 1)
+            self.assertIn("您的账号已停机", notifications[0])
+
+            # 第 2 轮仍为相同停机错误：单轮仍只试 1 次，且不重复推送轰炸
+            monitor._try_reconnect()
+            self.assertEqual(mock_login.call_count, 2)
+            self.assertEqual(monitor._non_retryable_streak, 2)
+            self.assertEqual(len(notifications), 1)
+
+        # 验证处于 60s/120s 退避冷却中：30 秒后掉线探针不会再次调度重连
+        monitor.is_online = False
+        monitor._reconnecting = False
+        monitor._last_reconnect_attempt = time.time() - 30
+        with (
+            patch.object(monitor, "probe_connectivity", return_value=offline_snap),
+            patch.object(monitor, "_trigger_reconnect") as mock_trig,
+        ):
+            monitor._run_probe_and_handle()
+            mock_trig.assert_not_called()
+
+        # 调用 reset_backoff() 后立即解除退避
+        monitor.reset_backoff()
+        self.assertFalse(monitor._non_retryable_error)
+        self.assertEqual(monitor._non_retryable_streak, 0)
+
+    def test_proxy_launch_triggers_once_even_under_probe_and_reconnect_race(self):
+        """验证主循环探测与重连线程并发判定在线时，同一会话严格只执行一次代理联动。"""
+        import threading
+        from campus_guard.battery import BatteryTracker
+        from campus_guard.models import ConnectivitySnapshot, ConnectivityState
+        from campus_guard.network import NetworkMonitor
+
+        monitor = NetworkMonitor(lambda _msg: None, BatteryTracker())
+        monitor.is_online = False
+        online_snap = ConnectivitySnapshot(
+            state=ConnectivityState.ONLINE,
+            wifi_ok=True,
+            gateway_ok=True,
+            internet_direct_ok=True,
+            internet_proxy_ok=False,
+            local_ip="10.211.0.100",
+            wifi_info="YADX-STU (已连接)",
+            clash_tun=False,
+            reason="网络在线 (校园网)",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        offline_snap = ConnectivitySnapshot(
+            state=ConnectivityState.INTERNET_DOWN,
+            wifi_ok=True,
+            gateway_ok=True,
+            internet_direct_ok=False,
+            internet_proxy_ok=False,
+            local_ip="10.211.0.100",
+            wifi_info="YADX-STU (已连接)",
+            clash_tun=False,
+            reason="直连外网不通",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        monitor.last_snapshot = offline_snap
+
+        launch_called = threading.Event()
+
+        def fake_launch(_cfg):
+            launch_called.set()
+            return True, "代理运行中且系统代理已处于开启状态 (127.0.0.1:7897)"
+
+        with (
+            patch("campus_guard.network.get_config_dict", return_value={"auto_start_proxy": True, "campus_account": "u"}),
+            patch("campus_guard.network.launch_proxy_and_enable", side_effect=fake_launch) as mock_launch,
+            patch("campus_guard.network.campus_login", return_value=(True, "认证成功")),
+            patch("campus_guard.network.trigger_bot_health_check"),
+            patch.object(monitor, "_wait", return_value=False),
+        ):
+            # 1. 主循环抢先探测到在线并触发代理联动
+            with patch.object(monitor, "probe_connectivity", return_value=online_snap):
+                monitor._run_probe_and_handle()
+            self.assertTrue(launch_called.wait(timeout=2.0))
+
+            # 2. 重连线程随后完成认证并验证在线 -> 不得清零标记重复触发第二次代理联动
+            with patch.object(monitor, "probe_connectivity", side_effect=[offline_snap, online_snap]):
+                monitor._try_reconnect()
+
+            self.assertEqual(mock_launch.call_count, 1)
+
+    def test_check_internet_short_circuits_on_captive_redirect_without_baidu_fallback(self):
+        """验证 Captive 204 探针明确收到 302 门户劫持时直接短路返回 False，不额外请求百度 HTTPS。"""
+        from campus_guard import system as sys_mod
+
+        head_calls = []
+
+        class CaptiveSession:
+            def __init__(self):
+                self.trust_env = True
+
+            def get(self, url, allow_redirects=False, timeout=1.5):
+                resp = MagicMock()
+                resp.status_code = 302
+                resp.text = ""
+                return resp
+
+            def head(self, url, allow_redirects=False, verify=True, timeout=1.5):
+                head_calls.append(url)
+                resp = MagicMock()
+                resp.status_code = 200
+                return resp
+
+        with patch("campus_guard.system.requests.Session", side_effect=CaptiveSession):
+            self.assertFalse(sys_mod.check_internet())
+            self.assertEqual(head_calls, [])
+
+    def test_transient_wifi_identifying_not_pinned_in_signature_cache(self):
+        """验证 NLA 返回『正在识别...』时不锁死永久签名缓存，优先显示最近重连 SSID 并在后续自动刷新。"""
+        import time
+        import campus_guard.system as sys_mod
+
+        old_cache = sys_mod._wlan_cache
+        old_sig = sys_mod._wlan_sig_cache
+        old_last = sys_mod._last_connected_wifi
+        try:
+            sys_mod._wlan_cache = (0.0, "未知", -1)
+            sys_mod._wlan_sig_cache = None
+            sys_mod._last_connected_wifi = (time.time(), "YADX-STU")
+
+            proc_identifying = SimpleNamespace(returncode=0, stdout="正在识别...\r\n".encode("gbk"), stderr=b"")
+            proc_real = SimpleNamespace(returncode=0, stdout=b"YADX-STU\r\n", stderr=b"")
+
+            with (
+                patch("campus_guard.system._get_wlan_signature", return_value=(True, "WLAN", "10.211.0.105")),
+                patch("campus_guard.system.sys.platform", "win32"),
+                patch("campus_guard.system.subprocess.run", side_effect=[proc_identifying, proc_real]) as mock_run,
+            ):
+                info1 = sys_mod.get_wifi_info(force=False)
+                self.assertEqual(info1, "YADX-STU (已连接)")
+                # 过渡态绝不锁定永久签名缓存
+                self.assertIsNone(sys_mod._wlan_sig_cache)
+                self.assertEqual(mock_run.call_count, 1)
+
+                # 模拟 2 秒短缓存过期后再次查询 -> 自动重检并锁入真实 NLA 名称
+                sys_mod._wlan_cache = (time.time() - sys_mod.WLAN_CACHE_TTL - 1.0, info1, 100)
+                info2 = sys_mod.get_wifi_info(force=False)
+                self.assertEqual(info2, "YADX-STU (已连接)")
+                self.assertEqual(sys_mod._wlan_sig_cache, (True, "10.211.0.105"))
+                self.assertEqual(mock_run.call_count, 2)
+        finally:
+            sys_mod._wlan_cache = old_cache
+            sys_mod._wlan_sig_cache = old_sig
+            sys_mod._last_connected_wifi = old_last
+
+    def test_telegram_bot_init_waits_and_recovers_after_prolonged_outage(self):
+        """验证断网期间 Bot 初始化等待且不放弃，网络恢复后立即被唤醒完成启动。"""
+        import asyncio
+        from unittest.mock import AsyncMock
+        from campus_guard.bot_health import trigger_bot_health_check
+        from campus_guard.telegram_bot import TelegramBot
+
+        mock_network = SimpleNamespace(is_online=False)
+        bot = TelegramBot(None, mock_network, BatteryTracker())
+
+        init_attempts = {"count": 0}
+
+        def build_fake_app():
+            app = MagicMock()
+            app.running = False
+            app.updater.running = False
+
+            async def fake_init():
+                init_attempts["count"] += 1
+                if init_attempts["count"] <= 2:
+                    raise OSError("temporary connect error")
+
+            app.initialize = AsyncMock(side_effect=fake_init)
+            app.start = AsyncMock()
+            app.stop = AsyncMock()
+            app.shutdown = AsyncMock()
+            app.updater.start_polling = AsyncMock()
+            app.updater.stop = AsyncMock()
+            app.bot.set_my_commands = AsyncMock()
+            return app
+
+        async def run_case():
+            async def wake_and_stop():
+                # 1. 断网期间确认未发起无效初始化
+                await asyncio.sleep(0.15)
+                self.assertEqual(init_attempts["count"], 0)
+                # 2. 模拟网络恢复并唤醒
+                mock_network.is_online = True
+                trigger_bot_health_check(network_restored=True)
+                # 等待重试并成功就绪
+                for _ in range(40):
+                    if bot._ready:
+                        break
+                    trigger_bot_health_check(network_restored=True)
+                    await asyncio.sleep(0.05)
+                self.assertTrue(bot._ready)
+                self.assertEqual(init_attempts["count"], 3)
+                bot._stop_requested = True
+                bot._wake_event.set()
+
+            with (
+                patch.object(bot, "_config", return_value={"telegram_bot_token": "tok", "telegram_user_id": 12345}),
+                patch.object(bot, "_build_app", side_effect=build_fake_app),
+                patch.object(bot, "_register_handlers"),
+                patch.object(bot, "_schedule_daily_report"),
+                patch.object(bot, "_schedule_weekly_report"),
+            ):
+                await asyncio.gather(bot.start(), wake_and_stop())
+
+        asyncio.run(run_case())
+
+    def test_telegram_bot_force_wake_bypasses_restart_cooldown(self):
+        """验证网络恢复唤醒 (force_wake=True) 在满足 5s 防抖后可打破 120s 冷却立即重拉 polling。"""
+        import asyncio
+        import time
+        from unittest.mock import AsyncMock
+        from campus_guard.telegram_bot import TelegramBot
+
+        bot = TelegramBot(None, SimpleNamespace(is_online=True), BatteryTracker())
+        mock_app = MagicMock()
+        mock_app.updater.running = False
+        mock_app.updater.stop = AsyncMock()
+        mock_app.updater.start_polling = AsyncMock()
+        bot.app = mock_app
+        bot._ready = True
+        bot._last_restart_attempt = time.time() - 10.0  # 小于 120s 冷却，大于 5s 防抖
+
+        # 常规健康检查：仍在 120s 冷却期内，不拉起
+        asyncio.run(bot._health_check(force_wake=False))
+        mock_app.updater.start_polling.assert_not_called()
+
+        # 网络恢复唤醒：立即打破 120s 冷却拉起 polling
+        asyncio.run(bot._health_check(force_wake=True))
+        mock_app.updater.start_polling.assert_awaited_once()
+
+    def test_telegram_queue_log_single_line_and_deduplicates_failure_notices(self):
+        """验证排队日志单行输出无换行碎片，且连续重复的校园网重连失败通知自动折叠。"""
+        from campus_guard.telegram_bot import TelegramBot
+
+        bot = TelegramBot(None, None, BatteryTracker())
+
+        with patch("campus_guard.telegram_bot.log") as mock_log:
+            bot.send_notification("⚠️ 网络连接断开：WiFi 链路断开\n网卡: 未知网卡\nWiFi: 未连接\n" + "X" * 90)
+            mock_log.info.assert_called_once()
+            preview = mock_log.info.call_args[0][1]
+            self.assertNotIn("\n", preview)
+            self.assertLessEqual(len(preview), 80)
+
+        bot._message_queue.clear()
+        bot.send_notification("❌ 校园网重连失败\n已连续失败 1 次\n原因: 欠费停机")
+        bot.send_notification("❌ 校园网重连失败\n已连续失败 2 次\n原因: 欠费停机")
+        bot.send_notification("❌ 校园网重连失败\n已连续失败 3 次\n原因: 欠费停机")
+        self.assertEqual(len(bot._message_queue), 1)
+        self.assertIn("已连续失败 3 次", bot._message_queue[0])
+
 
 if __name__ == "__main__":
     unittest.main()

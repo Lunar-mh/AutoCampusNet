@@ -100,7 +100,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, state
 
         <div className="px-2 flex items-center justify-between text-[10px] text-ink-tertiary">
           <span>AutoCampusNet</span>
-          <span className="font-mono">{state?.version ? `v${state.version}` : 'v2.3.2'}</span>
+          <span className="font-mono">{state?.version ? `v${state.version}` : 'v2.3.3'}</span>
         </div>
       </div>
     </aside>

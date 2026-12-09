@@ -4,7 +4,7 @@ from datetime import timedelta
 from threading import Event, RLock
 from typing import Callable
 
-from .auth import campus_login
+from .auth import campus_login, is_non_retryable_auth_error
 from .battery import BatteryTracker
 from .bot_health import trigger_bot_health_check
 from .config import get_config_dict
@@ -93,6 +93,18 @@ class NetworkMonitor:
         self._reconnecting = False
         self._last_reconnect_attempt: float = 0.0
         self._proxy_triggered_this_session: bool = False
+        self._last_auth_error: str = ""
+        self._non_retryable_error: bool = False
+        self._non_retryable_streak: int = 0
+
+    def reset_backoff(self) -> None:
+        """重置认证失败退避状态（用于更新账号密码或手动触发重连后立即恢复正常重连节奏）。"""
+        with self._lock:
+            self.retry_count = 0
+            self._last_auth_error = ""
+            self._non_retryable_error = False
+            self._non_retryable_streak = 0
+            self._last_reconnect_attempt = 0.0
 
     def record_event(self, text: str) -> None:
         """记录外部（如一键联网、手动认证等）触发的网络事件。"""
@@ -149,6 +161,7 @@ class NetworkMonitor:
             notify_msg: str | None = None
             should_reconnect = False
             should_launch_proxy = False
+            should_wake_bot = False
 
             with self._lock:
                 self.last_snapshot = snapshot
@@ -168,11 +181,12 @@ class NetworkMonitor:
                         "YES" if snapshot.clash_tun else "NO",
                     )
                     if not online:
+                        # 开机首次探测即离线通常属于 Wi-Fi 尚未就绪的瞬态，静默触发自愈，避免无意义告警排队
                         self.offline_since = time.time()
-                        notify_msg = self._format_down_message(snapshot)
                         should_reconnect = True
                     else:
                         should_launch_proxy = True
+                        should_wake_bot = True
                 # 状态边缘触发：首次由在线变为断开
                 elif self.is_online and not online:
                     self.offline_since = time.time()
@@ -186,12 +200,19 @@ class NetworkMonitor:
                 elif not self.is_online and online:
                     self.is_online = True
                     self.retry_count = 0
+                    self._last_auth_error = ""
+                    self._non_retryable_error = False
+                    self._non_retryable_streak = 0
                     self.last_event = f"网络恢复在线: {snapshot.reason}"
                     should_launch_proxy = True
+                    should_wake_bot = True
                 # 状态持续离线守护：若未连通且不在重连中，按照冷却周期自动再次触发自愈重连
                 elif not online and not self._reconnecting:
                     now = time.time()
-                    cooldown = min(15, max(3, 2 + min(self.retry_count * 2, 10)))
+                    if self._non_retryable_error:
+                        cooldown = min(300, 60 * (2 ** min(max(self._non_retryable_streak - 1, 0), 3)))
+                    else:
+                        cooldown = min(15, max(3, 2 + min(self.retry_count * 2, 10)))
                     if now - self._last_reconnect_attempt >= cooldown:
                         log.info("网络仍处于离线状态（%s），掉线探针自动调度自愈重连...", snapshot.reason)
                         should_reconnect = True
@@ -204,6 +225,8 @@ class NetworkMonitor:
                 self.notify(notify_msg)
             if should_reconnect:
                 self._trigger_reconnect()
+            if should_wake_bot:
+                trigger_bot_health_check(network_restored=True)
             if should_launch_proxy:
                 self._maybe_launch_proxy_after_online(snapshot)
         except Exception as err:
@@ -216,7 +239,7 @@ class NetworkMonitor:
         self.running = False
         self._stop_event.set()
 
-    def probe_connectivity(self) -> ConnectivitySnapshot:
+    def probe_connectivity(self, include_proxy_probe: bool = True) -> ConnectivitySnapshot:
         """执行同步探测并生成当前网络连通性快照。"""
         local_ip = get_local_ip()
         if_name, _ip, _mac = get_primary_interface_info()
@@ -226,8 +249,11 @@ class NetworkMonitor:
         # 校园网关探活
         gateway_ok = check_campus_gateway() if wifi_ok else False
         internet_direct_ok = check_internet() if (gateway_ok or wifi_ok) else False
-        internet_proxy_ok = check_proxy_internet()
         clash_tun = is_clash_tun_ip(local_ip)
+        if include_proxy_probe and (wifi_ok or clash_tun or if_name != "未知网卡"):
+            internet_proxy_ok = check_proxy_internet()
+        else:
+            internet_proxy_ok = False
 
         # 智能识别是否处于校园网环境
         is_campus = detect_is_campus_network(wifi_info, gateway_ok, local_ip)
@@ -340,10 +366,10 @@ class NetworkMonitor:
                 self.notify("❌ WiFi 重连失败，所有 SSID 均不可用")
                 return
 
-        # 2. 重新探活当前连通性与网络归属判定
-        if self._wait(1):
+        # 2. 重新探活当前连通性与网络归属判定（跳过无效代理外网超时探测以大幅提速）
+        if self._wait(0.3):
             return
-        new_snap = self.probe_connectivity()
+        new_snap = self.probe_connectivity(include_proxy_probe=False)
         if new_snap.online:
             log.info(
                 "Wi-Fi 重连后检测到网络已恢复在线 (%s, IP=%s)，跳过重复登录认证",
@@ -353,12 +379,14 @@ class NetworkMonitor:
             with self._lock:
                 self.is_online = True
                 self.retry_count = 0
+                self._last_auth_error = ""
+                self._non_retryable_error = False
+                self._non_retryable_streak = 0
                 self.last_snapshot = new_snap
                 self.last_event = f"网络连接恢复 ({new_snap.reason})"
-                self._proxy_triggered_this_session = False
             self.notify(self._format_restore_message(new_snap, 1))
             self.aggressive_mode = False
-            trigger_bot_health_check()
+            trigger_bot_health_check(network_restored=True)
             self._maybe_launch_proxy_after_online(new_snap)
             return
 
@@ -390,6 +418,8 @@ class NetworkMonitor:
         max_retries = max(2, int(cfg.get("reconnect_max_retries", 3)))
         verify_delay = int(cfg.get("reconnect_verify_delay_seconds", 2))
         fast_retry_delay = int(cfg.get("reconnect_fast_retry_seconds", 2))
+        last_fail_msg = ""
+        non_retryable_hit = False
 
         for attempt in range(1, max_retries + 1):
             log.info("校园网重连尝试 %d/%d", attempt, max_retries)
@@ -397,18 +427,20 @@ class NetworkMonitor:
             if success:
                 if self._wait(verify_delay):
                     return
-                new_snap = self.probe_connectivity()
+                new_snap = self.probe_connectivity(include_proxy_probe=False)
                 if new_snap.online:
                     with self._lock:
                         self.is_online = True
                         self.retry_count = 0
+                        self._last_auth_error = ""
+                        self._non_retryable_error = False
+                        self._non_retryable_streak = 0
                         self.last_snapshot = new_snap
                         self.last_event = "网络重连成功"
-                        self._proxy_triggered_this_session = False
                     self.tracker.record_reconnect()
                     self.notify(self._format_restore_message(new_snap, attempt))
                     self.aggressive_mode = False
-                    trigger_bot_health_check()
+                    trigger_bot_health_check(network_restored=True)
                     self._maybe_launch_proxy_after_online(new_snap)
                     return
                 log.warning(
@@ -418,9 +450,17 @@ class NetworkMonitor:
                     "OK" if new_snap.internet_direct_ok else "不通",
                 )
             else:
+                last_fail_msg = str(msg or "").strip()
+                if is_non_retryable_auth_error(last_fail_msg):
+                    non_retryable_hit = True
+                    single_err = " ".join(line.strip() for line in last_fail_msg.splitlines() if line.strip())
+                    log.warning("检测到不可自动恢复的认证拒绝（%s），中止本轮重复尝试并进入退避等待", single_err[:120])
+                    self.aggressive_mode = False
+                    break
+
                 # 若初次重试出现无法连接网关或超时，尝试快速嗅探更新校准参数并强力刷新链路
-                if attempt == 1 and any(k in msg for k in ("无法连接", "超时", "未配置", "网关", "未获取", "10065")):
-                    log.info("重连初次认证未成功 (%s)，正在自动嗅探网络网关进行二次校准...", msg)
+                if attempt == 1 and any(k in last_fail_msg for k in ("无法连接", "超时", "未配置", "网关", "未获取", "10065")):
+                    log.info("重连初次认证未成功 (%s)，正在自动嗅探网络网关进行二次校准...", last_fail_msg)
                     try:
                         from .auth import auto_detect_portal_config
                         sniff_ok, _, detected = auto_detect_portal_config()
@@ -447,9 +487,32 @@ class NetworkMonitor:
             if self._wait(fast_retry_delay):
                 return
 
-        self.retry_count += 1
-        self.last_event = f"重连失败: 连续失败 {self.retry_count} 次"
-        self.notify(f"❌ 校园网重连失败\n已连续失败 {self.retry_count} 次")
+        single_reason = " ".join(line.strip() for line in last_fail_msg.splitlines() if line.strip())
+        with self._lock:
+            self.retry_count += 1
+            prev_error = self._last_auth_error
+            self._last_auth_error = single_reason
+            if non_retryable_hit:
+                self._non_retryable_error = True
+                self._non_retryable_streak += 1
+            else:
+                self._non_retryable_error = False
+                self._non_retryable_streak = 0
+            retry_num = self.retry_count
+            self.last_event = (
+                f"重连失败: {single_reason[:60]}" if single_reason else f"重连失败: 连续失败 {retry_num} 次"
+            )
+
+        error_changed = bool(single_reason and single_reason != prev_error)
+        should_notify = (
+            retry_num in (1, 3, 10)
+            or (retry_num > 10 and retry_num % 20 == 0)
+            or error_changed
+        )
+        if should_notify:
+            detail = f"\n原因: {single_reason[:120]}" if single_reason else ""
+            hint = "\n（已进入低频退避等待，恢复账号或更新密码后将自动重连）" if non_retryable_hit else ""
+            self.notify(f"❌ 校园网重连失败\n已连续失败 {retry_num} 次{detail}{hint}")
 
     def get_status(self) -> str:
         status = "在线" if self.is_online else "离线"
@@ -491,6 +554,7 @@ class NetworkMonitor:
                 if ok:
                     self.record_event(f"代理联动: {msg}")
                     log.info("网络连通后代理联动完成: %s", msg)
+                    trigger_bot_health_check(network_restored=True)
                 else:
                     log.warning("网络连通后代理联动未完成: %s", msg)
                     with self._lock:

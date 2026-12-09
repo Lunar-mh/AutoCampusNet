@@ -19,6 +19,45 @@ from .universities import get_university_manager
 log = get_logger()
 
 
+_NON_RETRYABLE_AUTH_MARKERS = (
+    "停机",
+    "欠费",
+    "报停",
+    "余额不足",
+    "balance error",
+    "密码错误",
+    "账号不存在",
+    "账号或密码错误",
+    "已注销",
+    "未配置校园网",
+    "userid error",
+    "password error",
+    "ldap auth error",
+    "user_tab error",
+    "在线设备数量已达上限",
+    "当前时段不允许",
+    "当前时段暂停服务",
+    "mac 绑定冲突",
+    "mac 地址未绑定",
+    "online num error",
+    "time error",
+)
+_NON_RETRYABLE_AUTH_CODE_RE = re.compile(r"\b(512|1024|2048|4096|8192|16384)\b")
+
+
+def is_non_retryable_auth_error(msg: str) -> bool:
+    """判断认证失败原因是否属于不可通过短时重试自愈的业务/账号级拒绝。"""
+    text = str(msg or "").strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    if any(k in lowered for k in ("超时", "timeout", "timed out", "无法连接", "10065", "10061", "10051", "不可达")):
+        return False
+    if any(marker in lowered for marker in _NON_RETRYABLE_AUTH_MARKERS):
+        return True
+    return bool(_NON_RETRYABLE_AUTH_CODE_RE.search(lowered))
+
+
 def translate_network_error(err_msg: str) -> str:
     """将底层的网络与 HTTP 请求英文异常翻译为清晰友好的中文指引。"""
     lowered = str(err_msg).lower()
