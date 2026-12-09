@@ -20,15 +20,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, state
   ];
 
   return (
-    <aside className="w-52 h-full ios-glass-sidebar flex flex-col justify-between p-4 z-20 shrink-0">
+    <aside className="w-56 h-full ios-glass-sidebar flex flex-col justify-between p-4 z-20 shrink-0">
       <div>
         {/* 典雅品牌标识 */}
-        <div className="flex items-center gap-2.5 px-2 py-2.5 mb-5">
+        <div className="flex items-center gap-2.5 px-1 py-2.5 mb-5">
           <div className="w-9 h-9 rounded-xl bg-[#2b5797]/10 border border-[#2b5797]/20 flex items-center justify-center text-[#2b5797] shrink-0 shadow-sm">
             <Waves className="w-4 h-4 stroke-[2.2]" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-[14px] font-bold tracking-wide text-ink-primary truncate">AutoCampusNet</h1>
+            <h1 className="text-[13.5px] font-bold tracking-tight text-ink-primary whitespace-nowrap">AutoCampusNet</h1>
             <p className="text-[11px] text-ink-tertiary truncate">校园网无感守护</p>
           </div>
         </div>
