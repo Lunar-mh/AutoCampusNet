@@ -19,6 +19,7 @@ from .system import (
     get_primary_interface_info,
     get_wifi_info,
     get_wifi_signal_percent,
+    is_clash_tun_active,
     is_clash_tun_ip,
     is_wifi_link_up,
     reconnect_wifi,
@@ -249,7 +250,7 @@ class NetworkMonitor:
         # 校园网关探活
         gateway_ok = check_campus_gateway() if wifi_ok else False
         internet_direct_ok = check_internet() if (gateway_ok or wifi_ok) else False
-        clash_tun = is_clash_tun_ip(local_ip)
+        clash_tun = is_clash_tun_ip(local_ip) or is_clash_tun_active()
         if include_proxy_probe and (wifi_ok or clash_tun or if_name != "未知网卡"):
             internet_proxy_ok = check_proxy_internet()
         else:
@@ -336,8 +337,16 @@ class NetworkMonitor:
         self.aggressive_mode = True
         self.aggressive_start_time = time.time()
 
-        # 1. 尝试重连 WiFi：当 WiFi 断开，或网关不可达（网卡假死/ARP脱节）时立即强制重连刷新链路
-        need_force_wifi = (not snapshot.wifi_ok) or (not snapshot.gateway_ok)
+        # 1. 尝试重连 WiFi：当 WiFi 断开，或网关不可达（网卡假死/ARP脱节）时立即强制重连刷新链路；
+        # 若 Wi-Fi 已连且 Clash TUN 正在接管路由，避免仅因瞬时网关探活受阻而强断物理 Wi-Fi。
+        has_valid_ip = bool(
+            snapshot.local_ip
+            and snapshot.local_ip not in ("未知", "0.0.0.0")
+            and not snapshot.local_ip.startswith("169.254.")
+        )
+        need_force_wifi = (not snapshot.wifi_ok) or (
+            not snapshot.gateway_ok and not (snapshot.clash_tun and has_valid_ip)
+        )
         if not snapshot.wifi_ok or need_force_wifi:
             if is_campus:
                 target_ssids = self._get_campus_ssids()

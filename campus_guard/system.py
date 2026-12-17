@@ -470,6 +470,27 @@ def is_clash_tun_ip(ip: str) -> bool:
     return ip.startswith("198.18.") or ip.startswith("198.19.")
 
 
+def is_clash_tun_active() -> bool:
+    """检测本机是否存在处于活跃状态的 Clash / Mihomo / Wintun 虚拟网卡（排除 Tailscale）。"""
+    try:
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        for name, stat in stats.items():
+            if not stat.isup:
+                continue
+            lowered = str(name or "").strip().lower()
+            if "tailscale" in lowered:
+                continue
+            if any(marker in lowered for marker in ("mihomo", "clash", "wintun", "sing-box")):
+                return True
+            for addr in addrs.get(name, []):
+                if addr.family == socket.AF_INET and is_clash_tun_ip(str(addr.address or "")):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def is_wifi_link_up() -> bool:
     for name, stats in psutil.net_if_stats().items():
         lowered = name.lower()

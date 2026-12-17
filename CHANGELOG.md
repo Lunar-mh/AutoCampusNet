@@ -4,6 +4,20 @@
 
 ---
 
+## [2.4.2] - 2026-12-17
+
+### 优化 (Changed)
+- **Clash TUN 虚拟网卡精准识别（自动排除 Tailscale）** (`campus_guard/system.py`、`network.py`)：
+  - 新增 `is_clash_tun_active()` 遍历活跃网卡与 IPv4 地址，识别 `mihomo` / `clash` / `wintun` / `sing-box` 虚拟网卡及 `198.18.x.x` / `198.19.x.x` Fake-IP 网段，同时明确排除 `Tailscale` 虚拟网卡，避免误判。
+  - `NetworkMonitor.probe_connectivity()` 综合出口 IP 与活跃 TUN 网卡状态判定 `clash_tun`，显著提升 TUN 场景识别准确度。
+
+### 修复 (Fixed)
+- **修复开启 Clash TUN 模式时偶发误断物理 Wi-Fi 的冲突** (`campus_guard/network.py`)：
+  - 当物理 Wi-Fi 已连接且持有有效局域网 IP、同时检测到 `clash_tun=True` 时，避免仅因 TUN 接管路由导致瞬时网关探活受阻（`gateway_ok=False`）就触发 `netsh wlan disconnect` 强断物理 Wi-Fi。
+- **回归测试扩充** (`tests/test_campus_guard.py`)：新增 2 项针对 Clash TUN 网卡识别（排除 Tailscale）及 TUN 活跃时不强断 Wi-Fi 的单元测试，全量单元测试扩充至 128 项全部通过。
+
+---
+
 ## [2.4.1] - 2026-12-09
 
 ### 优化 (Changed)

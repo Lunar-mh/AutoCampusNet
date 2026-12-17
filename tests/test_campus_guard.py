@@ -1579,6 +1579,78 @@ class CampusGuardTests(unittest.TestCase):
         self.assertEqual(len(bot._message_queue), 1)
         self.assertIn("已连续失败 3 次", bot._message_queue[0])
 
+    def test_is_clash_tun_active_detects_mihomo_and_ignores_tailscale(self):
+        from campus_guard.system import is_clash_tun_active
+        import socket
+
+        fake_stats = {
+            "Tailscale": SimpleNamespace(isup=True),
+            "WLAN": SimpleNamespace(isup=True),
+            "本地连接": SimpleNamespace(isup=True),
+        }
+        fake_addrs = {
+            "Tailscale": [SimpleNamespace(family=socket.AF_INET, address="100.114.33.118")],
+            "WLAN": [SimpleNamespace(family=socket.AF_INET, address="10.211.244.29")],
+            "本地连接": [SimpleNamespace(family=socket.AF_INET, address="198.18.0.1")],
+        }
+        with (
+            patch("campus_guard.system.psutil.net_if_stats", return_value=fake_stats),
+            patch("campus_guard.system.psutil.net_if_addrs", return_value=fake_addrs),
+        ):
+            self.assertTrue(is_clash_tun_active())
+
+        fake_addrs_no_tun = {
+            "Tailscale": [SimpleNamespace(family=socket.AF_INET, address="100.114.33.118")],
+            "WLAN": [SimpleNamespace(family=socket.AF_INET, address="10.211.244.29")],
+            "本地连接": [],
+        }
+        with (
+            patch("campus_guard.system.psutil.net_if_stats", return_value=fake_stats),
+            patch("campus_guard.system.psutil.net_if_addrs", return_value=fake_addrs_no_tun),
+        ):
+            self.assertFalse(is_clash_tun_active())
+
+    def test_try_reconnect_does_not_force_disconnect_wifi_when_clash_tun_active(self):
+        from campus_guard.models import ConnectivitySnapshot
+
+        monitor = NetworkMonitor(lambda _: None, BatteryTracker())
+        tun_snap = ConnectivitySnapshot(
+            state=ConnectivityState.GATEWAY_DOWN,
+            wifi_ok=True,
+            gateway_ok=False,
+            internet_direct_ok=False,
+            internet_proxy_ok=True,
+            local_ip="10.211.244.29",
+            wifi_info="YADX-STU (已连接)",
+            clash_tun=True,
+            reason="校园网网关不可达",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        online_snap = ConnectivitySnapshot(
+            state=ConnectivityState.ONLINE,
+            wifi_ok=True,
+            gateway_ok=True,
+            internet_direct_ok=True,
+            internet_proxy_ok=True,
+            local_ip="10.211.244.29",
+            wifi_info="YADX-STU (已连接)",
+            clash_tun=True,
+            reason="网络在线 (校园网)",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        monitor.last_snapshot = tun_snap
+
+        with (
+            patch("campus_guard.network.reconnect_wifi", return_value=True) as mock_wifi,
+            patch.object(monitor, "probe_connectivity", return_value=online_snap),
+            patch.object(monitor, "_wait", return_value=False),
+        ):
+            monitor._try_reconnect()
+
+        mock_wifi.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
