@@ -738,6 +738,7 @@ class CampusGuardTests(unittest.TestCase):
         monitor.last_snapshot = offline_snap
 
         with (
+            patch("campus_guard.network.is_mobile_hotspot_active", return_value=False),
             patch("campus_guard.network.reconnect_wifi") as mock_reconn,
             patch("campus_guard.network.campus_login", return_value=(True, "认证成功")),
             patch.object(monitor, "probe_connectivity", return_value=offline_snap),
@@ -1277,6 +1278,7 @@ class CampusGuardTests(unittest.TestCase):
         monitor.last_snapshot = offline_snap
 
         with (
+            patch("campus_guard.network.is_mobile_hotspot_active", return_value=False),
             patch("campus_guard.network.reconnect_wifi", return_value=True) as mock_reconn,
             patch("campus_guard.network.campus_login", return_value=(True, "认证成功")),
             patch.object(monitor, "probe_connectivity", return_value=offline_snap),
@@ -1650,6 +1652,111 @@ class CampusGuardTests(unittest.TestCase):
             monitor._try_reconnect()
 
         mock_wifi.assert_not_called()
+
+    def test_is_mobile_hotspot_active_detects_ics_subnet(self):
+        from campus_guard.system import is_mobile_hotspot_active
+        import socket
+
+        fake_stats = {
+            "本地连接* 2": SimpleNamespace(isup=True),
+            "WLAN": SimpleNamespace(isup=True),
+        }
+        fake_addrs_on = {
+            "本地连接* 2": [SimpleNamespace(family=socket.AF_INET, address="192.168.137.1")],
+            "WLAN": [SimpleNamespace(family=socket.AF_INET, address="10.211.244.29")],
+        }
+        with (
+            patch("campus_guard.system.psutil.net_if_stats", return_value=fake_stats),
+            patch("campus_guard.system.psutil.net_if_addrs", return_value=fake_addrs_on),
+        ):
+            self.assertTrue(is_mobile_hotspot_active())
+
+        fake_addrs_off = {
+            "本地连接* 2": [],
+            "WLAN": [SimpleNamespace(family=socket.AF_INET, address="10.211.244.29")],
+        }
+        with (
+            patch("campus_guard.system.psutil.net_if_stats", return_value=fake_stats),
+            patch("campus_guard.system.psutil.net_if_addrs", return_value=fake_addrs_off),
+        ):
+            self.assertFalse(is_mobile_hotspot_active())
+
+    def test_probe_connectivity_stays_online_when_clash_tun_and_proxy_ok(self):
+        """验证开启 Clash TUN 且代理/TUN 外网畅通时，即便校园网关探活受阻也不误判离线。"""
+        monitor = NetworkMonitor(lambda _: None, BatteryTracker())
+        with (
+            patch("campus_guard.network.get_local_ip", return_value="10.211.244.29"),
+            patch("campus_guard.network.get_primary_interface_info", return_value=("WLAN", "10.211.244.29", "aa:bb")),
+            patch("campus_guard.network.is_wifi_link_up", return_value=True),
+            patch("campus_guard.network.get_wifi_info", return_value="YADX-STU (90%)"),
+            patch("campus_guard.network.check_campus_gateway", return_value=False),
+            patch("campus_guard.network.check_internet", return_value=False),
+            patch("campus_guard.network.is_clash_tun_active", return_value=True),
+            patch("campus_guard.network.check_proxy_internet", return_value=True),
+            patch("campus_guard.network.detect_is_campus_network", return_value=True),
+        ):
+            snap = monitor.probe_connectivity()
+
+        self.assertEqual(snap.state, ConnectivityState.ONLINE)
+        self.assertTrue(snap.online)
+        self.assertTrue(snap.clash_tun)
+
+    def test_try_reconnect_protects_wifi_when_hotspot_active_until_retries_exceeded(self):
+        """验证移动热点活跃且有有效 IP 时，前 2 次波动不强断物理 Wi-Fi，连续失败 >= 2 次才兜底强刷。"""
+        from campus_guard.models import ConnectivitySnapshot
+
+        monitor = NetworkMonitor(lambda _: None, BatteryTracker())
+        hotspot_snap = ConnectivitySnapshot(
+            state=ConnectivityState.GATEWAY_DOWN,
+            wifi_ok=True,
+            gateway_ok=False,
+            internet_direct_ok=False,
+            internet_proxy_ok=False,
+            local_ip="10.211.244.29",
+            wifi_info="YADX-STU (90%)",
+            clash_tun=False,
+            reason="校园网网关不可达",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        online_snap = ConnectivitySnapshot(
+            state=ConnectivityState.ONLINE,
+            wifi_ok=True,
+            gateway_ok=True,
+            internet_direct_ok=True,
+            internet_proxy_ok=True,
+            local_ip="10.211.244.29",
+            wifi_info="YADX-STU (90%)",
+            clash_tun=False,
+            reason="网络在线 (校园网)",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        monitor.last_snapshot = hotspot_snap
+
+        # 首次波动：保护热点不强断物理 Wi-Fi
+        monitor.retry_count = 0
+        with (
+            patch("campus_guard.network.is_mobile_hotspot_active", return_value=True),
+            patch("campus_guard.network.reconnect_wifi", return_value=True) as mock_wifi,
+            patch.object(monitor, "probe_connectivity", return_value=online_snap),
+            patch.object(monitor, "_wait", return_value=False),
+        ):
+            monitor._try_reconnect()
+        mock_wifi.assert_not_called()
+
+        # 连续失败 2 次后：允许兜底强刷假死 Wi-Fi
+        monitor.last_snapshot = hotspot_snap
+        monitor.retry_count = 2
+        with (
+            patch("campus_guard.network.is_mobile_hotspot_active", return_value=True),
+            patch("campus_guard.network.reconnect_wifi", return_value=True) as mock_wifi2,
+            patch.object(monitor, "probe_connectivity", return_value=online_snap),
+            patch.object(monitor, "_wait", return_value=False),
+        ):
+            monitor._try_reconnect()
+        mock_wifi2.assert_called_once()
+        self.assertTrue(mock_wifi2.call_args.kwargs.get("force", False))
 
 
 if __name__ == "__main__":

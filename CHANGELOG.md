@@ -4,6 +4,20 @@
 
 ---
 
+## [2.4.3] - 2026-12-21
+
+### 优化 (Changed)
+- **Clash TUN + Windows 移动热点共存深度加固** (`campus_guard/system.py`、`network.py`)：
+  - 新增 `is_mobile_hotspot_active()` 检测本机 Windows 移动热点（ICS `192.168.137.x`）活跃状态；
+  - 当移动热点活跃且物理网卡持有有效局域网 IP 时，前 2 次网络波动优先采用软探活/认证恢复，不盲目执行 `netsh wlan disconnect` 强断物理 Wi-Fi 而连带打断移动热点，连续失败 `>= 2` 次确认真假死后再兜底强刷。
+
+### 修复 (Fixed)
+- **修复 Clash TUN 代理外网已畅通时仍误判校园网离线的问题** (`campus_guard/network.py`)：
+  - `NetworkMonitor.probe_connectivity()` 中当 `clash_tun=True` 且 `internet_proxy_ok=True` 时优先判定为 `ConnectivityState.ONLINE`（`网络在线 (通过代理/TUN)`），彻底消除 TUN 接管路由期间因校园网关探活受阻反复触发离线告警与重连调度。
+- **回归测试扩充** (`tests/test_campus_guard.py`)：新增 3 项针对移动热点识别、TUN 代理畅通免误判及热点保护阈值的自动化测试，全量单元测试扩充至 131 项全部通过。
+
+---
+
 ## [2.4.2] - 2026-12-17
 
 ### 优化 (Changed)

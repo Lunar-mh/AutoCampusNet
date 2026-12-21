@@ -21,6 +21,7 @@ from .system import (
     get_wifi_signal_percent,
     is_clash_tun_active,
     is_clash_tun_ip,
+    is_mobile_hotspot_active,
     is_wifi_link_up,
     reconnect_wifi,
 )
@@ -268,6 +269,10 @@ class NetworkMonitor:
             state = ConnectivityState.ONLINE
             reason = f"网络在线 ({'校园网' if is_campus else '家庭/免认证网络'})"
             gateway_ok = True
+        elif clash_tun and not gateway_ok and internet_proxy_ok:
+            # Clash TUN 接管路由导致校园网关探活受阻，但代理/TUN 外网已畅通：系统实际在线，避免误判离线重连
+            state = ConnectivityState.ONLINE
+            reason = "网络在线 (通过代理/TUN)"
         elif is_campus and not gateway_ok:
             state = ConnectivityState.GATEWAY_DOWN
             reason = "校园网网关不可达"
@@ -338,15 +343,16 @@ class NetworkMonitor:
         self.aggressive_start_time = time.time()
 
         # 1. 尝试重连 WiFi：当 WiFi 断开，或网关不可达（网卡假死/ARP脱节）时立即强制重连刷新链路；
-        # 若 Wi-Fi 已连且 Clash TUN 正在接管路由，避免仅因瞬时网关探活受阻而强断物理 Wi-Fi。
+        # 若 Wi-Fi 已连且持有有效 IP，且处于 Clash TUN 接管路由或 Windows 移动热点活跃期（前 2 次波动），
+        # 避免盲目触发 netsh wlan disconnect 强断物理 Wi-Fi 而把移动热点与 TUN 链路一并打断。
+        hotspot_active = is_mobile_hotspot_active()
         has_valid_ip = bool(
             snapshot.local_ip
             and snapshot.local_ip not in ("未知", "0.0.0.0")
             and not snapshot.local_ip.startswith("169.254.")
         )
-        need_force_wifi = (not snapshot.wifi_ok) or (
-            not snapshot.gateway_ok and not (snapshot.clash_tun and has_valid_ip)
-        )
+        protect_wifi = has_valid_ip and (snapshot.clash_tun or (hotspot_active and self.retry_count < 2))
+        need_force_wifi = (not snapshot.wifi_ok) or (not snapshot.gateway_ok and not protect_wifi)
         if not snapshot.wifi_ok or need_force_wifi:
             if is_campus:
                 target_ssids = self._get_campus_ssids()

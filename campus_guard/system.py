@@ -491,6 +491,22 @@ def is_clash_tun_active() -> bool:
     return False
 
 
+def is_mobile_hotspot_active() -> bool:
+    """检测本机是否处于 Windows 移动热点（ICS 192.168.137.x）开启状态。"""
+    try:
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        for name, stat in stats.items():
+            if not stat.isup:
+                continue
+            for addr in addrs.get(name, []):
+                if addr.family == socket.AF_INET and str(addr.address or "").startswith("192.168.137."):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def is_wifi_link_up() -> bool:
     for name, stats in psutil.net_if_stats().items():
         lowered = name.lower()
