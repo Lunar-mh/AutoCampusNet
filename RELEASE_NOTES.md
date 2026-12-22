@@ -1,14 +1,17 @@
-# AutoCampusNet v2.4.4 发布说明 (Windows x64)
+# AutoCampusNet v2.4.5 发布说明 (Windows x64)
 
-**AutoCampusNet** v2.4.4 修复托盘热唤醒控制中心时偶发误显示 `.NET WinForms` 内部隐藏窗口 `GDI+ Window (AutoCampusNet.exe)` 且无法关闭的幽灵弹窗问题。
+**AutoCampusNet** v2.4.5 进一步打磨后台日志洁净度与重连效率：为 Telegram Bot 唤醒与初始化增加 3 秒防抖/最小退避保护，并在校园网网关已确认“设备在线”但上游外网受阻时提前跳出单轮无效重复登录。
 
 ---
 
 ## 核心更新亮点
 
-### 1. 彻底修复 `GDI+ Window` 幽灵弹窗
-- `focus_pid_window()` 改为精确匹配控制中心主窗口标题，并过滤掉 `GDI+` 内部消息窗口、有 Owner 辅助窗口及无标题栏（`WS_CAPTION`）隐藏窗口；
-- 新增单元测试覆盖主窗口标题过滤规则，全量单元测试扩充至 **132 项**全部通过。
+### 1. Telegram Bot 3 秒唤醒防抖与初始化退避保护
+- `trigger_bot_health_check(network_restored=True)` 新增 3 秒防抖窗口，`_sleep_interruptible()` 增加 `min_delay` 冷却保护，消除开机刚启动代理端口时百毫秒内连撞两次 `ConnectError` 的噪音。
+
+### 2. 网关确认“已在线”时提前跳出单轮无效登录
+- 当 Dr.COM 网关确认当前设备已在线但外网仍不通时，单轮重连提前结束，不再重复提交第 2/3 次无效登录请求，并移除 `drcom.py` 中重复的一次在线复核请求；
+- 新增 3 项单元测试，全量单元测试扩充至 **135 项**全部通过。
 
 ---
 
@@ -16,6 +19,6 @@
 
 | 资产名称 | 平台架构 | 打包形式 | 运行方式 |
 | :--- | :--- | :--- | :--- |
-| `AutoCampusNet-v2.4.4-Windows-x64.zip` | Windows 10 / 11 (x64) | 绿色便携免安装 | 解压后双击 `AutoCampusNet.exe` 即可运行 |
+| `AutoCampusNet-v2.4.5-Windows-x64.zip` | Windows 10 / 11 (x64) | 绿色便携免安装 | 解压后双击 `AutoCampusNet.exe` 即可运行 |
 
 > 完整变更记录请参阅 [CHANGELOG.md](https://github.com/Lunar-mh/AutoCampusNet/blob/main/CHANGELOG.md)。

@@ -4,6 +4,19 @@
 
 ---
 
+## [2.4.5] - 2026-12-22
+
+### 优化 (Changed)
+- **Telegram Bot 唤醒防抖与初始化退避加固** (`campus_guard/bot_health.py`、`telegram_bot.py`)：
+  - `trigger_bot_health_check(network_restored=True)` 新增 3 秒防抖窗口，防止开机启动代理瞬间被高频连续唤醒；
+  - `_sleep_interruptible()` 新增 `min_delay` 最小退避保护（初始化失败后默认至少冷却 3 秒，同时保留停止请求即时退出），彻底消除毫秒级连续撞两次 `ConnectError` 的日志噪音。
+- **校园网网关“已在线”早停重试优化** (`campus_guard/network.py`、`adapters/drcom.py`)：
+  - 当 Dr.COM 网关已确认当前设备处于在线状态但直连公网仍不通时，单轮重连立即跳出循环，避免继续发起第 2/3 次无效登录并重复触发 `512`；
+  - 顺手移除 `drcom.py` 中重复的一次后置 `_check_already_online()` HTTP 探测。
+- **回归测试扩充** (`tests/test_campus_guard.py`)：新增 3 项单元测试，全量单元测试扩充至 **135 项**全部通过。
+
+---
+
 ## [2.4.4] - 2026-12-22
 
 ### 修复 (Fixed)

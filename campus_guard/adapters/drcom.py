@@ -263,12 +263,6 @@ class DrcomAdapter(BaseAuthAdapter):
                 return True, online_msg
 
             if "512" in last_msg or "密码错误" in last_msg:
-                # 若双模验证被拒，复核网关是否已处于在线注销页（避免已在线时的假报错）
-                is_online, online_msg = self._check_already_online(auth_url, config.campus_account)
-                if is_online:
-                    log.info("Dr.COM 收到 512 但网关确认当前设备已在线，判定为已连通")
-                    return True, online_msg
-
                 user_hint = (
                     "校园网认证失败：密码错误 (Dr.COM 512)。已自动尝试「,0,前缀」与「标准学号」双模验证均被网关拒绝，"
                     "若开通了运营商宽带可添加后缀（如 @dx 电信、@cmcc 移动、@lt 联通），"

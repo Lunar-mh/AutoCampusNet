@@ -1485,6 +1485,7 @@ class CampusGuardTests(unittest.TestCase):
 
         mock_network = SimpleNamespace(is_online=False)
         bot = TelegramBot(None, mock_network, BatteryTracker())
+        bot._init_retry_min_delay = 0.0
 
         init_attempts = {"count": 0}
 
@@ -1527,6 +1528,7 @@ class CampusGuardTests(unittest.TestCase):
                 bot._wake_event.set()
 
             with (
+                patch("campus_guard.bot_health._WAKE_DEBOUNCE_SECONDS", 0.0),
                 patch.object(bot, "_config", return_value={"telegram_bot_token": "tok", "telegram_user_id": 12345}),
                 patch.object(bot, "_build_app", side_effect=build_fake_app),
                 patch.object(bot, "_register_handlers"),
@@ -1757,6 +1759,106 @@ class CampusGuardTests(unittest.TestCase):
             monitor._try_reconnect()
         mock_wifi2.assert_called_once()
         self.assertTrue(mock_wifi2.call_args.kwargs.get("force", False))
+
+    def test_trigger_bot_health_check_debounces_burst_wakes(self):
+        """验证 3 秒防抖窗口内连续触发网络恢复唤醒会被抑制，超过窗口后可再次唤醒。"""
+        import threading
+        from campus_guard import bot_health
+
+        ev = threading.Event()
+        old_ev = bot_health._bot_wake_event
+        old_loop = bot_health._bot_loop
+        old_fn = bot_health._bot_health_check_fn
+        try:
+            bot_health.register_bot_wake_event(ev)
+            bot_health.register_bot_health_check(None, lambda **_: None)
+            bot_health.reset_bot_wake_debounce()
+
+            with (
+                patch.object(bot_health, "_WAKE_DEBOUNCE_SECONDS", 3.0),
+                patch.object(bot_health.time, "monotonic", side_effect=[100.0, 100.14, 103.5]),
+            ):
+                bot_health.trigger_bot_health_check(network_restored=True)
+                self.assertTrue(ev.is_set())
+
+                ev.clear()
+                bot_health.trigger_bot_health_check(network_restored=True)
+                self.assertFalse(ev.is_set())
+
+                bot_health.trigger_bot_health_check(network_restored=True)
+                self.assertTrue(ev.is_set())
+        finally:
+            bot_health._bot_wake_event = old_ev
+            bot_health._bot_loop = old_loop
+            bot_health._bot_health_check_fn = old_fn
+            bot_health.reset_bot_wake_debounce()
+
+    def test_telegram_bot_sleep_interruptible_respects_min_delay(self):
+        """验证初始化退避等待在 min_delay 期间不会被唤醒事件提前打断，但停止请求可立即退出。"""
+        import asyncio
+        import time
+        from campus_guard.telegram_bot import TelegramBot
+
+        bot = TelegramBot(None, SimpleNamespace(is_online=True), BatteryTracker())
+
+        async def run_case():
+            async def wake_early():
+                await asyncio.sleep(0.05)
+                bot._wake_event.set()
+
+            t0 = time.monotonic()
+            res, _ = await asyncio.gather(
+                bot._sleep_interruptible(5.0, min_delay=0.25),
+                wake_early(),
+            )
+            elapsed = time.monotonic() - t0
+            self.assertTrue(res)
+            self.assertGreaterEqual(elapsed, 0.22)
+
+            # 停止请求应立即打断 min_delay
+            async def stop_early():
+                await asyncio.sleep(0.05)
+                bot._stop_requested = True
+
+            t1 = time.monotonic()
+            res2, _ = await asyncio.gather(
+                bot._sleep_interruptible(5.0, min_delay=2.0),
+                stop_early(),
+            )
+            elapsed2 = time.monotonic() - t1
+            self.assertFalse(res2)
+            self.assertLess(elapsed2, 0.8)
+
+        asyncio.run(run_case())
+
+    def test_reconnect_breaks_early_when_gateway_reports_already_online(self):
+        """验证网关确认当前设备已在线但外网仍不通时，单轮重连提前跳出不再重复发起 3 次登录。"""
+        from campus_guard.network import ConnectivitySnapshot, ConnectivityState, NetworkMonitor
+
+        monitor = NetworkMonitor(lambda *_: None, BatteryTracker())
+        down_snap = ConnectivitySnapshot(
+            state=ConnectivityState.INTERNET_DOWN,
+            wifi_ok=True,
+            gateway_ok=True,
+            internet_direct_ok=False,
+            internet_proxy_ok=False,
+            local_ip="10.211.244.29",
+            wifi_info="YADX-STU (90%)",
+            clash_tun=False,
+            reason="已连校园网但外网不通",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        monitor.last_snapshot = down_snap
+
+        with (
+            patch("campus_guard.network.campus_login", return_value=(True, "网关确认当前设备已处于在线状态（账号: 12345）")) as mock_login,
+            patch.object(monitor, "probe_connectivity", return_value=down_snap),
+            patch.object(monitor, "_wait", return_value=False),
+        ):
+            monitor._try_reconnect()
+
+        self.assertEqual(mock_login.call_count, 1)
 
 
 if __name__ == "__main__":

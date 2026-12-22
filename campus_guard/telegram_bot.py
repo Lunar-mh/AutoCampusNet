@@ -97,6 +97,7 @@ class TelegramBot:
         self._last_restart_attempt = 0.0
         self._restart_cooldown_seconds = 120.0
         self._force_wake_cooldown_seconds = 5.0
+        self._init_retry_min_delay = 3.0
         self._wake_event = threading.Event()
         self._bot_lock = threading.Lock()
         self._bot_thread: threading.Thread | None = None
@@ -118,14 +119,17 @@ class TelegramBot:
 
         return Application.builder().token(self._config()["telegram_bot_token"]).build()
 
-    async def _sleep_interruptible(self, seconds: float) -> bool:
+    async def _sleep_interruptible(self, seconds: float, min_delay: float = 0.0) -> bool:
         """可被停止请求或网络恢复事件随时唤醒的异步等待。返回 False 表示已请求停止。"""
-        deadline = time.monotonic() + max(0.0, float(seconds))
+        start = time.monotonic()
+        deadline = start + max(0.0, float(seconds))
+        min_deadline = start + max(0.0, float(min_delay))
         while not self._stop_requested:
-            if self._wake_event.is_set():
+            now = time.monotonic()
+            if self._wake_event.is_set() and now >= min_deadline:
                 self._wake_event.clear()
                 return True
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 return True
             await asyncio.sleep(min(0.25, remaining))
@@ -275,7 +279,7 @@ class TelegramBot:
                         log.warning("Bot 初始化失败（第%d次），%d秒后重试: %s", fail_count, delay, err)
                     else:
                         log.debug("Bot 初始化失败（第%d次），%d秒后重试: %s", fail_count, delay, err)
-                    await self._sleep_interruptible(delay)
+                    await self._sleep_interruptible(delay, min_delay=min(self._init_retry_min_delay, delay))
 
             if self._stop_requested:
                 return

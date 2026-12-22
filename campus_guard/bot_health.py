@@ -3,12 +3,23 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
+import time
 from collections.abc import Awaitable, Callable
 
 
 _bot_health_check_fn: Callable[..., Awaitable[None]] | None = None
 _bot_loop: asyncio.AbstractEventLoop | None = None
 _bot_wake_event: threading.Event | None = None
+_WAKE_DEBOUNCE_SECONDS: float = 3.0
+_last_wake_monotonic: float = 0.0
+_wake_lock = threading.Lock()
+
+
+def reset_bot_wake_debounce() -> None:
+    """重置 Bot 唤醒防抖时间戳（用于测试或显式复位）。"""
+    global _last_wake_monotonic
+    with _wake_lock:
+        _last_wake_monotonic = 0.0
 
 
 def register_bot_health_check(
@@ -27,6 +38,13 @@ def register_bot_wake_event(wake_event: threading.Event | None) -> None:
 
 
 def trigger_bot_health_check(network_restored: bool = False) -> None:
+    global _last_wake_monotonic
+    if network_restored and _WAKE_DEBOUNCE_SECONDS > 0:
+        now = time.monotonic()
+        with _wake_lock:
+            if _last_wake_monotonic > 0.0 and (now - _last_wake_monotonic) < _WAKE_DEBOUNCE_SECONDS:
+                return
+            _last_wake_monotonic = now
     if network_restored and _bot_wake_event is not None:
         _bot_wake_event.set()
     if _bot_loop and _bot_health_check_fn and not _bot_loop.is_closed():

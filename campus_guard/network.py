@@ -464,6 +464,10 @@ class NetworkMonitor:
                     "OK" if new_snap.gateway_ok else "不可达",
                     "OK" if new_snap.internet_direct_ok else "不通",
                 )
+                msg_text = str(msg or "")
+                if "已处于在线状态" in msg_text or "已在线" in msg_text:
+                    log.info("网关确认当前设备已在线但外网仍不通（多为上游链路或本地路由异常），跳过本轮后续重复登录")
+                    break
             else:
                 last_fail_msg = str(msg or "").strip()
                 if is_non_retryable_auth_error(last_fail_msg):
