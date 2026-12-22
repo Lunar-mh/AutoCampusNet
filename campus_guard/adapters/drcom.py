@@ -59,6 +59,22 @@ def _get_account_candidates(account: str) -> list[str]:
     return [f",0,{acc}", acc]
 
 
+def _mask_account(account: str) -> str:
+    raw = str(account or "").strip()
+    if not raw:
+        return "******"
+    prefix = ""
+    body = raw
+    if raw.startswith(",0,"):
+        prefix = ",0,"
+        body = raw[3:]
+    if len(body) <= 4:
+        masked = "****"
+    else:
+        masked = f"{body[:2]}***{body[-2:]}"
+    return f"{prefix}{masked}"
+
+
 
 def parse_drcom_response(text: str) -> tuple[bool, str]:
     """解析 Dr.COM 认证接口返回的 JSONP/JSON 响应。"""
@@ -161,7 +177,7 @@ class DrcomAdapter(BaseAuthAdapter):
             text = getattr(resp, "text", "")
             clean_acc = account.strip().lstrip(",0,")
             if "注销页" in text or "Dr.COMWebLoginID_1.htm" in text or (clean_acc and f"uid='{clean_acc}'" in text):
-                return True, f"网关确认当前设备已处于在线状态（账号: {clean_acc}）"
+                return True, f"网关确认当前设备已处于在线状态（账号: {_mask_account(clean_acc)}）"
         except BaseException:
             pass
         return False, ""
@@ -250,9 +266,9 @@ class DrcomAdapter(BaseAuthAdapter):
                     if any(k in msg for k in ("密码错误", "512", "账号不存在", "1024")):
                         log.info(
                             "Dr.COM 账号格式 [%s] 认证未通过 (%s)，自动尝试备选格式 [%s]...",
-                            cand,
+                            _mask_account(cand),
                             msg,
-                            candidates[idx + 1],
+                            _mask_account(candidates[idx + 1]),
                         )
                         continue
 

@@ -8,7 +8,7 @@
 
   <p>
     <a href="https://github.com/Lunar-mh/AutoCampusNet/actions/workflows/ci.yml"><img src="https://github.com/Lunar-mh/AutoCampusNet/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
-    <a href="https://github.com/Lunar-mh/AutoCampusNet/releases/latest"><img src="https://img.shields.io/badge/Release-v2.4.5-2B5797?style=flat-square&logo=github" alt="Release" /></a>
+    <a href="https://github.com/Lunar-mh/AutoCampusNet/releases/latest"><img src="https://img.shields.io/badge/Release-v2.4.6-2B5797?style=flat-square&logo=github" alt="Release" /></a>
     <a href="https://github.com/Lunar-mh/AutoCampusNet/releases"><img src="https://img.shields.io/github/downloads/Lunar-mh/AutoCampusNet/total?style=flat-square&color=1F7A53&label=Downloads" alt="Downloads" /></a>
     <a href="https://github.com/Lunar-mh/AutoCampusNet/stargazers"><img src="https://img.shields.io/github/stars/Lunar-mh/AutoCampusNet?style=flat-square&color=CF8A27&logo=github" alt="Stars" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square&logo=windows" alt="Platform" />
@@ -69,7 +69,7 @@
 
 ## 三步快速上手
 
-1. **下载便携包**：前往 [Releases](https://github.com/Lunar-mh/AutoCampusNet/releases/latest) 下载 `AutoCampusNet-v2.4.5-Windows-x64.zip`（附 `SHA256SUMS.txt` 可选校验完整性）。
+1. **下载便携包**：前往 [Releases](https://github.com/Lunar-mh/AutoCampusNet/releases/latest) 下载 `AutoCampusNet-v2.4.6-Windows-x64.zip`（附 `SHA256SUMS.txt` 可选校验完整性）。
 2. **解压即运行**：解压至任意目录后双击 `AutoCampusNet.exe`（Windows 10/11 原生支持 WebView2，无需安装 Python 或 Node.js；首次启动自动解除下载 `Zone.Identifier` 安全锁定）。
 3. **一键联网守护**：填写校园网账号密码并点击 **「一键极速联网」** 即可自动保存并常驻后台；如需自动开启代理，在 **「核心配置」** 中打开 Clash 联动并点击自动探测即可。
 

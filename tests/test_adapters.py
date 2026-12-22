@@ -140,6 +140,45 @@ class TestAdapters(unittest.TestCase):
             self.assertIn("self.yau.edu.cn", msg)
             self.assertIn("双模验证", msg)
 
+    def test_drcom_masks_account_in_retry_logs_and_online_msg(self) -> None:
+        from campus_guard.adapters.drcom import _mask_account
+
+        self.assertEqual(_mask_account(",0,1110623014015"), ",0,11***15")
+        self.assertEqual(_mask_account("1110623014015"), "11***15")
+        self.assertEqual(_mask_account("1234"), "****")
+
+        cfg = Config(
+            campus_account="1110623014015",
+            campus_password="secret",
+            campus_auth_url="http://10.200.84.3:801/eportal/portal/login",
+        )
+        adapter = DrcomAdapter()
+        with (
+            patch("requests.Session") as mock_session_cls,
+            patch("requests.get") as mock_get,
+            self.assertLogs("CampusGuard", level="INFO") as cm,
+        ):
+            mock_session = MagicMock()
+            mock_session_cls.return_value = mock_session
+
+            resp1 = MagicMock()
+            resp1.text = 'dr1003({"result":0,"msg":"512"})'
+            resp2 = MagicMock()
+            resp2.text = 'dr1003({"result":0,"msg":"512"})'
+            mock_session.get.side_effect = [resp1, resp2]
+
+            online_resp = MagicMock()
+            online_resp.text = "<title>注销页</title><script>uid='1110623014015'</script>"
+            mock_get.return_value = online_resp
+
+            ok, msg = adapter.login(cfg, "10.212.1.2", "aa:bb:cc:dd:ee:ff")
+
+        self.assertTrue(ok)
+        self.assertNotIn("1110623014015", msg)
+        self.assertIn("11***15", msg)
+        for line in cm.output:
+            self.assertNotIn("1110623014015", line)
+
 
     def test_srun_fingerprint_and_mock(self) -> None:
         adapter = SrunAdapter()

@@ -435,6 +435,8 @@ class NetworkMonitor:
         fast_retry_delay = int(cfg.get("reconnect_fast_retry_seconds", 2))
         last_fail_msg = ""
         non_retryable_hit = False
+        gateway_conn_fail_streak = 0
+        stale_wifi_refreshed = False
 
         for attempt in range(1, max_retries + 1):
             log.info("校园网重连尝试 %d/%d", attempt, max_retries)
@@ -477,6 +479,11 @@ class NetworkMonitor:
                     self.aggressive_mode = False
                     break
 
+                if any(k in last_fail_msg for k in ("无法连接", "超时", "10065")):
+                    gateway_conn_fail_streak += 1
+                else:
+                    gateway_conn_fail_streak = 0
+
                 # 若初次重试出现无法连接网关或超时，尝试快速嗅探更新校准参数并强力刷新链路
                 if attempt == 1 and any(k in last_fail_msg for k in ("无法连接", "超时", "未配置", "网关", "未获取", "10065")):
                     log.info("重连初次认证未成功 (%s)，正在自动嗅探网络网关进行二次校准...", last_fail_msg)
@@ -495,6 +502,23 @@ class NetworkMonitor:
                             log.info("自愈重连动态校准完成: %s", detected)
                     except Exception as sniff_err:
                         log.debug("重连自愈嗅探异常: %s", sniff_err)
+
+                if (
+                    gateway_conn_fail_streak >= 2
+                    and not stale_wifi_refreshed
+                    and attempt < max_retries
+                    and not new_snap.clash_tun
+                    and not is_mobile_hotspot_active()
+                    and bool(str(cfg.get("campus_wifi_ssid", "")).strip())
+                ):
+                    stale_wifi_refreshed = True
+                    log.info(
+                        "自动重连连续 %d 次连接认证网关超时，疑似 Wi-Fi 假死链路，强制刷新无线关联...",
+                        gateway_conn_fail_streak,
+                    )
+                    reconnect_wifi(force=True)
+                    if self._wait(2):
+                        return
 
             if self.aggressive_mode and self.aggressive_start_time:
                 elapsed = time.time() - self.aggressive_start_time

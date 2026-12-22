@@ -1860,6 +1860,89 @@ class CampusGuardTests(unittest.TestCase):
 
         self.assertEqual(mock_login.call_count, 1)
 
+    def test_reconnect_refreshes_stale_wifi_after_consecutive_gateway_timeouts(self):
+        """验证连续 2 次连接认证网关超时后会自动刷新假死 Wi-Fi，但在移动热点活跃时保护不断线。"""
+        from campus_guard.network import ConnectivitySnapshot, ConnectivityState, NetworkMonitor
+
+        monitor = NetworkMonitor(lambda *_: None, BatteryTracker())
+        down_snap = ConnectivitySnapshot(
+            state=ConnectivityState.INTERNET_DOWN,
+            wifi_ok=True,
+            gateway_ok=True,
+            internet_direct_ok=False,
+            internet_proxy_ok=False,
+            local_ip="10.211.201.229",
+            wifi_info="YADX-STU (90%)",
+            clash_tun=False,
+            reason="已连校园网但外网不通",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        online_snap = ConnectivitySnapshot(
+            state=ConnectivityState.ONLINE,
+            wifi_ok=True,
+            gateway_ok=True,
+            internet_direct_ok=True,
+            internet_proxy_ok=True,
+            local_ip="10.211.201.229",
+            wifi_info="YADX-STU (90%)",
+            clash_tun=False,
+            reason="网络在线 (校园网)",
+            is_campus_network=True,
+            active_interface="WLAN",
+        )
+        cfg = {
+            "campus_wifi_ssid": "YADX-STU",
+            "campus_account": "123456",
+            "reconnect_max_retries": 3,
+            "reconnect_verify_delay_seconds": 0,
+            "reconnect_fast_retry_seconds": 0,
+        }
+
+        # 场景 1：无移动热点 -> 连续 2 次超时后触发 force=True 刷新 Wi-Fi，第 3 次成功在线
+        monitor.last_snapshot = down_snap
+        with (
+            patch("campus_guard.network.get_config_dict", return_value=cfg),
+            patch("campus_guard.network.is_mobile_hotspot_active", return_value=False),
+            patch("campus_guard.network.reconnect_wifi", return_value=True) as mock_wifi,
+            patch(
+                "campus_guard.network.campus_login",
+                side_effect=[
+                    (False, "无法连接延安大学认证网关 (10.200.84.3)"),
+                    (False, "无法连接延安大学认证网关 (10.200.84.3)"),
+                    (True, "认证成功"),
+                ],
+            ),
+            patch.object(monitor, "probe_connectivity", side_effect=[down_snap, online_snap]),
+            patch.object(monitor, "_wait", return_value=False),
+            patch("campus_guard.auth.auto_detect_portal_config", return_value=(False, "", {})),
+        ):
+            monitor._try_reconnect()
+        mock_wifi.assert_called_once_with(force=True)
+        self.assertTrue(monitor.is_online)
+
+        # 场景 2：移动热点活跃 -> 不执行 force 断 Wi-Fi 刷新
+        monitor.is_online = False
+        monitor.last_snapshot = down_snap
+        with (
+            patch("campus_guard.network.get_config_dict", return_value=cfg),
+            patch("campus_guard.network.is_mobile_hotspot_active", return_value=True),
+            patch("campus_guard.network.reconnect_wifi", return_value=True) as mock_wifi_hs,
+            patch(
+                "campus_guard.network.campus_login",
+                side_effect=[
+                    (False, "无法连接延安大学认证网关 (10.200.84.3)"),
+                    (False, "无法连接延安大学认证网关 (10.200.84.3)"),
+                    (True, "认证成功"),
+                ],
+            ),
+            patch.object(monitor, "probe_connectivity", side_effect=[down_snap, online_snap]),
+            patch.object(monitor, "_wait", return_value=False),
+            patch("campus_guard.auth.auto_detect_portal_config", return_value=(False, "", {})),
+        ):
+            monitor._try_reconnect()
+        mock_wifi_hs.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

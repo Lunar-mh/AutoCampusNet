@@ -4,6 +4,19 @@
 
 ---
 
+## [2.4.6] - 2026-12-22
+
+### 修复 (Fixed)
+- **Dr.COM 重试日志与已在线消息学号脱敏** (`campus_guard/adapters/drcom.py`)：
+  - 新增 `_mask_account()`，对双模账号重试日志及“网关确认已在线”提示中的学号统一打码（如 `,0,11***15` / `11***15`），杜绝导出日志时明文暴露学号。
+
+### 优化 (Changed)
+- **自动重连连续网关超时自动刷新假死 Wi-Fi** (`campus_guard/network.py`)：
+  - 当自动重连连续 2 次连接认证网关超时时，若未开启 Clash TUN 且未开启 Windows 移动热点，则自动执行一次 `reconnect_wifi(force=True)` 刷新假死无线关联，显著缩短开机首连假死等待时间。
+- **回归测试扩充** (`tests/test_adapters.py`、`tests/test_campus_guard.py`)：新增 2 项单元测试，全量单元测试扩充至 **137 项**全部通过。
+
+---
+
 ## [2.4.5] - 2026-12-22
 
 ### 优化 (Changed)
