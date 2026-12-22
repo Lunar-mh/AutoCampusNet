@@ -4,6 +4,16 @@
 
 ---
 
+## [2.4.4] - 2026-12-22
+
+### 修复 (Fixed)
+- **修复热唤醒控制中心误显示 WinForms `GDI+ Window` 关不掉幽灵弹窗的问题** (`campus_guard/ipc.py`)：
+  - 新增 `_is_target_main_window_title()` 精确匹配主窗口标题并排除 `GDI+` 隐藏消息窗口；
+  - `focus_pid_window()` 增加 `GW_OWNER` 与 `WS_CAPTION` 过滤，确保不会误将 `.NET WinForms` 内部辅助窗口置前显示。
+- **回归测试扩充** (`tests/test_ipc_and_ui_process.py`)：新增 `test_is_target_main_window_title_excludes_gdi_plus_window`，全量单元测试扩充至 132 项全部通过。
+
+---
+
 ## [2.4.3] - 2026-12-21
 
 ### 优化 (Changed)

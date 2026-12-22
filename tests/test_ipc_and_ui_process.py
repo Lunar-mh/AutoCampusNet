@@ -293,6 +293,15 @@ class TestIpcAndUiProcess(unittest.TestCase):
         out = subprocess.check_output([sys.executable, "-c", code], text=True).strip()
         self.assertEqual(out, "", f"UI 子进程入口意外导入了后台重型模块: {out}")
 
+    def test_is_target_main_window_title_excludes_gdi_plus_window(self) -> None:
+        """验证主窗口标题精确匹配，严格排除 WinForms/GDI+ 隐藏消息窗口。"""
+        from campus_guard.ipc import _is_target_main_window_title
+
+        self.assertTrue(_is_target_main_window_title("AutoCampusNet"))
+        self.assertFalse(_is_target_main_window_title("GDI+ Window (AutoCampusNet.exe)"))
+        self.assertFalse(_is_target_main_window_title("GDI+ Window"))
+        self.assertFalse(_is_target_main_window_title(""))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -191,6 +191,17 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _is_target_main_window_title(title: str, title_hint: str = "AutoCampusNet") -> bool:
+    """精确匹配控制中心主窗口标题，严格排除 WinForms/GDI+ 等内部隐藏消息窗口。"""
+    cleaned = str(title or "").strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if lowered.startswith("gdi+") or "gdi+ window" in lowered:
+        return False
+    return lowered == str(title_hint or "AutoCampusNet").strip().lower()
+
+
 def focus_pid_window(pid: int, title_hint: str = "AutoCampusNet") -> bool:
     """在 Windows 下将指定 UI 子进程的主窗口从最小化/后台恢复并前置。"""
     if sys.platform != "win32" or pid <= 0:
@@ -202,6 +213,9 @@ def focus_pid_window(pid: int, title_hint: str = "AutoCampusNet") -> bool:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         matched_hwnds: list[int] = []
 
+        GW_OWNER = 4
+        GWL_STYLE = -16
+        WS_CAPTION = 0x00C00000
         WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _enum_cb(hwnd, _lparam):
@@ -209,13 +223,17 @@ def focus_pid_window(pid: int, title_hint: str = "AutoCampusNet") -> bool:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
             if proc_id.value != pid:
                 return True
+            if user32.GetWindow(hwnd, GW_OWNER):
+                return True
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            if not (style & WS_CAPTION):
+                return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value or ""
-            if title_hint.lower() in title.lower():
+            if _is_target_main_window_title(buf.value or "", title_hint):
                 matched_hwnds.append(int(hwnd))
                 return False
             return True
